@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "coherence/engine.hpp"
+#include "engine_helpers.hpp"
 #include "engine_impl.hpp"
 
 namespace coherence {
@@ -152,28 +153,18 @@ std::string CoherenceEngine::Impl::render_decision_log_locked() const {
 }
 
 Status CoherenceEngine::Impl::append_locked(const JournalEntry& entry) {
-  if (!config.enable_durability || store == nullptr) return Status::success();
-  std::lock_guard<std::mutex> guard(store_mutex);
-  JournalEntry stamped = entry;
-  stamped.sequence = next_journal_sequence++;
-  // The journal is written before the entry is allowed to influence in-memory
-  // durable state, so durable state never claims more than the log contains.
-  Status written = store->append(stamped);
-  if (!written.ok()) {
-    store_healthy = false;
-    return written;
-  }
-  Status applied = apply_journal_entry(durable, stamped, store->limits());
-  if (!applied.ok()) {
-    store_healthy = false;
-    return applied;
-  }
-  return Status::success();
+  return append_many_locked({entry});
 }
 
 Status CoherenceEngine::Impl::append_many_locked(const std::vector<JournalEntry>& entries) {
   if (!config.enable_durability || store == nullptr || entries.empty()) {
     return Status::success();
+  }
+  // Every write may be the one that fills the journal: a journal above its
+  // bound could not be loaded again.
+  const bool caught_up = durable_behind && catch_up_locked().ok();
+  if (!caught_up && !durable_behind) {
+    (void)maybe_compact_locked();
   }
   std::lock_guard<std::mutex> guard(store_mutex);
   std::vector<JournalEntry> stamped;
@@ -188,6 +179,8 @@ Status CoherenceEngine::Impl::append_many_locked(const std::vector<JournalEntry>
   Status written = store->append_batch(stamped);
   if (!written.ok()) {
     store_healthy = false;
+    // The snapshot just taken already contains what the caller takes back now.
+    if (caught_up) durable_behind = true;
     return written;
   }
   for (const JournalEntry& entry : stamped) {
@@ -197,30 +190,57 @@ Status CoherenceEngine::Impl::append_many_locked(const std::vector<JournalEntry>
       return applied;
     }
   }
+  store_healthy = !durable_behind;
   return Status::success();
 }
 
-void CoherenceEngine::Impl::upsert_durable_object_locked(const ObjectRecord& record) {
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertObject;
-  entry.object = record;
-  scrub_object_for_persistence(entry.object);
-  (void)append_locked(entry);
+Status CoherenceEngine::Impl::catch_up_locked() {
+  // A reservation in flight must not become durable through a compaction.
+  if (!in_flight_publications.empty()) {
+    return Status(StatusCode::InvalidState, "a publication reservation is in flight");
+  }
+  DurableImage image = snapshot_image_locked();
+  {
+    std::lock_guard<std::mutex> guard(store_mutex);
+    Status compacted = store->compact(image);
+    if (!compacted.ok()) {
+      store_healthy = false;
+      return compacted;
+    }
+  }
+  durable = std::move(image);
+  durable_behind = false;
+  store_healthy = true;
+  return Status::success();
 }
 
-void CoherenceEngine::Impl::upsert_durable_region_locked(const RegionRecord& record) {
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertRegion;
-  entry.region = record;
-  (void)append_locked(entry);
+DurableImage CoherenceEngine::Impl::snapshot_image_locked() const {
+  DurableImage image;
+  image.sequence = next_journal_sequence - 1;
+  image.epoch = epoch;
+  image.domains = domains;
+  image.policies = policies;
+  image.regions = regions;
+  image.invalidations = invalidations;
+  image.syncs = syncs;
+  for (const auto& [id, record] : participants) {
+    ParticipantRecord copy = record;
+    scrub_participant_for_persistence(copy);
+    image.participants.emplace(id, std::move(copy));
+  }
+  for (const auto& [id, record] : objects) {
+    ObjectRecord copy = record;
+    scrub_object_for_persistence(copy);
+    image.objects.emplace(id, std::move(copy));
+  }
+  return image;
 }
 
-void CoherenceEngine::Impl::upsert_durable_participant_locked(const ParticipantRecord& record) {
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertParticipant;
-  entry.participant = record;
-  scrub_participant_for_persistence(entry.participant);
-  (void)append_locked(entry);
+void CoherenceEngine::Impl::attach_evidence_locked(RegionRecord& region,
+                                                   const EvidenceRecord& evidence) {
+  region.evidence = evidence.id;
+  region.evidence_generation = evidence.generation;
+  evidence_sources[region.id] = EvidenceSource{evidence.kind, evidence.sequence};
 }
 
 Status CoherenceEngine::Impl::maybe_compact_locked() {
@@ -230,7 +250,11 @@ Status CoherenceEngine::Impl::maybe_compact_locked() {
   // has actually been appended.
   if (!in_flight_publications.empty()) return Status::success();
   std::lock_guard<std::mutex> guard(store_mutex);
-  if (store->journal_bytes() < compaction_threshold_bytes) return Status::success();
+  const std::uint64_t threshold =
+      std::min(compaction_threshold_bytes, store->limits().max_journal_bytes / 2);
+  if (store->journal_bytes() < threshold) return Status::success();
+  // Positions handed out for entries that were refused are covered as well.
+  durable.sequence = std::max(durable.sequence, next_journal_sequence - 1);
   Status compacted = store->compact(durable);
   if (!compacted.ok()) {
     store_healthy = false;
@@ -239,12 +263,6 @@ Status CoherenceEngine::Impl::maybe_compact_locked() {
   return Status::success();
 }
 
-void CoherenceEngine::Impl::compact_locked() {
-  if (!config.enable_durability || store == nullptr) return;
-  if (!in_flight_publications.empty()) return;
-  std::lock_guard<std::mutex> guard(store_mutex);
-  (void)store->compact(durable);
-}
 
 std::vector<RegionId> CoherenceEngine::Impl::object_replica_ids_locked(ObjectId object) const {
   const auto it = objects.find(object);
@@ -272,13 +290,25 @@ void CoherenceEngine::Impl::mark_regions_stale_locked(ObjectId object, VersionId
     const auto region_it = regions.find(region_id);
     if (region_it == regions.end()) continue;
     RegionRecord& region = region_it->second;
-    if (region.state == CoherenceState::Current) {
+    if (region.dirty == DirtyCondition::DirtyUnpublished) {
+      // Another replica of the writer that was modified as well. The version
+      // was published from elsewhere, so what it holds belongs to no version.
+      region.dirty = DirtyCondition::DirtyLost;
+      region.version = VersionId::nil();
+      if (region.state == CoherenceState::Dirty) region.state = CoherenceState::Stale;
+      region.note = "unpublished modification superseded by authoritative version " +
+                    authoritative.to_string();
+      region.evidence = EvidenceId::nil();
+      region.evidence_generation = EvidenceGeneration::nil();
+    } else if (region.state == CoherenceState::Current) {
       region.state = CoherenceState::Stale;
       region.note = "superseded by authoritative version " + authoritative.to_string();
       region.evidence = EvidenceId::nil();
       region.evidence_generation = EvidenceGeneration::nil();
-      upsert_durable_region_locked(region);
     }
+    // Observations made before the first publication named versions of their
+    // own. None of them can be the published one or a later one.
+    if (region.version >= authoritative) region.version = VersionId::nil();
   }
 }
 
@@ -286,17 +316,13 @@ void CoherenceEngine::Impl::release_reads_for_participant_locked(ParticipantId p
                                                                  ParticipantBootId boot) {
   for (auto& [object_id, object] : objects) {
     (void)object_id;
-    bool changed = false;
+    // Read grants are dynamic and are never part of the durable record.
     for (ReadGrant& grant : object.reads) {
       if (grant.released) continue;
       if (grant.participant != participant) continue;
       if (boot.defined() && grant.boot != boot) continue;
       grant.released = true;
-      changed = true;
-    }
-    if (changed) {
       object.updated_sequence = sequence;
-      upsert_durable_object_locked(object);
     }
   }
 }
@@ -470,8 +496,10 @@ void fence_incarnation_locked(CoherenceEngine::Impl& state, ParticipantId id,
     }
     region.evidence = EvidenceId::nil();
     region.evidence_generation = EvidenceGeneration::nil();
-    region.note = "owning participant was fenced: " + reason;
+    region.note = engine_detail::bounded_text("owning participant was fenced: " + reason);
     region.updated_sequence = state.sequence;
+    // A grant over contents that are no longer readable protects nothing.
+    engine_detail::release_reads_of_region_locked(state, region);
     JournalEntry entry;
     entry.kind = JournalEntryKind::UpsertRegion;
     entry.region = region;
@@ -502,9 +530,9 @@ void fence_incarnation_locked(CoherenceEngine::Impl& state, ParticipantId id,
     (void)invalidation_id;
     if (invalidation.target_participant != id || invalidation.target_boot != boot) continue;
     if (invalidation.state != InvalidationState::Requested) continue;
-    invalidation.state = InvalidationState::Superseded;
-    invalidation.settled_sequence = state.sequence;
-    invalidation.rationale = "target replica generation disappeared with the fenced participant";
+    engine_detail::settle_invalidation_locked(
+        state, invalidation, InvalidationState::Superseded,
+        "target replica generation disappeared with the fenced participant");
     JournalEntry entry;
     entry.kind = JournalEntryKind::UpsertInvalidation;
     entry.invalidation = invalidation;
@@ -558,22 +586,42 @@ Result<ParticipantRecord> CoherenceEngine::register_participant(std::string name
   std::vector<JournalEntry> entries;
   if (existing != impl_->participant_index.end()) {
     record = impl_->participants.at(existing->second);
+    if (record.boot == boot && record.lifecycle == ParticipantLifecycle::Fenced) {
+      // The same incarnation, which stays fenced. It is answered with that fact
+      // and does not become live again.
+      return Result<ParticipantRecord>::success(record);
+    }
     if (record.boot == boot && record.lifecycle != ParticipantLifecycle::Retired) {
       // Same incarnation re-registering: idempotent, no fence, no new identity.
       record.last_epoch = epoch;
       record.live = true;
-      if (record.lifecycle == ParticipantLifecycle::Observed ||
-          record.lifecycle == ParticipantLifecycle::Admitted) {
-        record.lifecycle = ParticipantLifecycle::Active;
-      }
+      record.lifecycle = ParticipantLifecycle::Active;
+      record.node_label = std::move(node_label);
+      JournalEntry entry;
+      entry.kind = JournalEntryKind::UpsertParticipant;
+      entry.participant = record;
+      scrub_participant_for_persistence(entry.participant);
+      Status written = impl_->append_locked(entry);
+      if (!written.ok()) return Result<ParticipantRecord>::failure(written);
       impl_->participants[record.id] = record;
-      impl_->upsert_durable_participant_locked(record);
       impl_->tick();
       return Result<ParticipantRecord>::success(record);
     }
     if (record.lifecycle == ParticipantLifecycle::Retired) {
       return Result<ParticipantRecord>::failure(
           Status(StatusCode::Retired, "the participant identity has been retired", name));
+    }
+    // A boot that was superseded never comes back: admitting it would fence the
+    // incarnation that replaced it.
+    const bool superseded =
+        boot == record.previous_boot ||
+        std::any_of(impl_->regions.begin(), impl_->regions.end(), [&](const auto& item) {
+          return item.second.participant == record.id && item.second.boot == boot;
+        });
+    if (superseded) {
+      return Result<ParticipantRecord>::failure(
+          Status(StatusCode::StaleBoot, "the boot identity was superseded by a later incarnation and is fenced",
+                 name));
     }
     // A new boot under the same durable name creates a distinct incarnation.
     // The previous incarnation is fenced permanently: authority held before the
@@ -635,8 +683,17 @@ Result<ParticipantRecord> CoherenceEngine::register_participant(std::string name
   scrub_participant_for_persistence(entry.participant);
   entries.push_back(std::move(entry));
   Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) return Result<ParticipantRecord>::failure(written);
-
+  if (!written.ok()) {
+    const auto superseded = impl_->participants.find(record.id);
+    if (superseded != impl_->participants.end()) {
+      // The new incarnation was not admitted, but the previous one stays fenced.
+      superseded->second.lifecycle = ParticipantLifecycle::Fenced;
+      superseded->second.live = false;
+      superseded->second.fence_reason = record.fence_reason;
+      impl_->durable_behind = true;
+    }
+    return Result<ParticipantRecord>::failure(written);
+  }
   impl_->participants[record.id] = record;
   impl_->participant_index[record.name] = record.id;
   impl_->tick();
@@ -682,7 +739,16 @@ Result<ParticipantRecord> CoherenceEngine::mark_session_closed(ParticipantId id,
   if (record.lifecycle == ParticipantLifecycle::Active) {
     record.lifecycle = ParticipantLifecycle::Degraded;
   }
-  impl_->upsert_durable_participant_locked(record);
+  JournalEntry entry;
+  entry.kind = JournalEntryKind::UpsertParticipant;
+  entry.participant = record;
+  scrub_participant_for_persistence(entry.participant);
+  Status written = impl_->append_locked(entry);
+  if (!written.ok()) {
+    // The session is gone whether or not that could be recorded.
+    impl_->durable_behind = true;
+    return Result<ParticipantRecord>::failure(written);
+  }
   impl_->tick();
   const ParticipantRecord copy = record;
   return Result<ParticipantRecord>::success(copy);
@@ -708,11 +774,12 @@ Result<ParticipantRecord> CoherenceEngine::fence_participant(ParticipantId id,
         Status(StatusCode::Retired, "the participant is already retired", participant.name));
   }
   const ParticipantBootId boot = participant.boot;
-
+  reason = engine_detail::bounded_text(std::move(reason));
   // Note on ordering: a fence always takes effect in memory even if the durable
   // record cannot be written. Failing to revoke authority because a disk write
   // failed would be strictly less safe than failing to record the revocation,
-  // so the error is reported and the store is marked unhealthy instead.
+  // so the error is reported and the store is marked unhealthy instead. The
+  // record is made up for with the next durable write.
   impl_->tick();
   std::vector<JournalEntry> entries;
 
@@ -727,9 +794,11 @@ Result<ParticipantRecord> CoherenceEngine::fence_participant(ParticipantId id,
   participant_entry.participant = participant;
   scrub_participant_for_persistence(participant_entry.participant);
   entries.push_back(std::move(participant_entry));
-
   Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) return Result<ParticipantRecord>::failure(written);
+  if (!written.ok()) {
+    impl_->durable_behind = true;
+    return Result<ParticipantRecord>::failure(written);
+  }
 
   impl_->tick();
   const ParticipantRecord copy = participant;

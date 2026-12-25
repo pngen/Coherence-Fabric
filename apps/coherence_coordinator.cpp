@@ -1,12 +1,16 @@
 // Coherence Fabric -- Apache License 2.0 -- Copyright 2026 Summon Software Labs.
 //
 // coherence_coordinator: the process that owns distributed coherence authority.
+#include <atomic>
+#include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "coherence/coordinator.hpp"
@@ -15,10 +19,22 @@
 
 namespace {
 
-coherence::Coordinator* g_coordinator = nullptr;
+// A signal handler may do no more than set this. Stopping takes locks and joins
+// threads, which the interrupted thread may be in the middle of.
+std::atomic<bool> g_stop_requested{false};
+void handle_signal(int) { g_stop_requested.store(true); }
 
-void handle_signal(int) {
-  if (g_coordinator != nullptr) (void)g_coordinator->stop();
+/// A number is decimal digits and nothing else. A cut or misread value would act
+/// on something the caller never named.
+template <typename Number>
+bool parse_number(const std::string& text, Number& out) {
+  Number value{};
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+    return false;
+  }
+  out = value;
+  return true;
 }
 
 void usage() {
@@ -48,6 +64,12 @@ bool next_value(int argc, char** argv, int& index, std::string& out) {
   return true;
 }
 
+int invalid(const std::string& option, const std::string& value) {
+  std::fprintf(stderr, "coherence_coordinator: %s does not accept '%s'\n", option.c_str(),
+               value.c_str());
+  return 2;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -74,7 +96,7 @@ int main(int argc, char** argv) {
       continue;
     }
     if (arg == "--port" && next_value(argc, argv, i, value)) {
-      options.port = static_cast<std::uint16_t>(std::strtoul(value.c_str(), nullptr, 10));
+      if (!parse_number(value, options.port)) return invalid(arg, value);
       continue;
     }
     if (arg == "--state" && next_value(argc, argv, i, value)) {
@@ -90,16 +112,15 @@ int main(int argc, char** argv) {
       continue;
     }
     if (arg == "--max-sessions" && next_value(argc, argv, i, value)) {
-      options.max_sessions = std::strtoull(value.c_str(), nullptr, 10);
+      if (!parse_number(value, options.max_sessions)) return invalid(arg, value);
       continue;
     }
     if (arg == "--max-object-length" && next_value(argc, argv, i, value)) {
-      options.engine.max_object_length = std::strtoull(value.c_str(), nullptr, 10);
+      if (!parse_number(value, options.engine.max_object_length)) return invalid(arg, value);
       continue;
     }
     if (arg == "--max-frame" && next_value(argc, argv, i, value)) {
-      options.frames.max_body_bytes =
-          static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+      if (!parse_number(value, options.frames.max_body_bytes)) return invalid(arg, value);
       continue;
     }
     if (arg == "--ready-file" && next_value(argc, argv, i, value)) {
@@ -121,7 +142,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  g_coordinator = &coordinator;
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
 
@@ -132,17 +152,33 @@ int main(int argc, char** argv) {
 
   if (!ready_file.empty()) {
     const std::string text = "port=" + std::to_string(coordinator.port()) + "\n";
-    (void)coherence::atomic_replace_file(
+    const coherence::Status written = coherence::atomic_replace_file(
         ready_file, coherence::ByteSpan(reinterpret_cast<const std::byte*>(text.data()),
                                         text.size()));
+    if (!written.ok()) {
+      std::fprintf(stderr, "coherence_coordinator: %s\n", written.to_string().c_str());
+      return 1;
+    }
   }
 
+  std::atomic<bool> finished{false};
+  std::thread stopper([&coordinator, &finished] {
+    while (!finished.load()) {
+      if (g_stop_requested.load()) {
+        (void)coordinator.stop();
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  });
   coherence::Status served = accept_once ? coordinator.accept_and_serve_one() : coordinator.run();
+  finished.store(true);
+  stopper.join();
   (void)coordinator.stop();
   if (!served.ok() && served.code() != coherence::StatusCode::TransportFailure) {
     std::fprintf(stderr, "coherence_coordinator: %s\n", served.to_string().c_str());
   }
   std::printf("stopped=1\n");
   std::fflush(stdout);
-  return 0;
+  return accept_once || served.ok() ? 0 : 1;
 }

@@ -9,12 +9,14 @@
 //   --coordinator H:P   -- the CLI attaches to a running coordinator. State
 //                          changing commands are issued through a real control
 //                          session, so the CLI is a genuine participant.
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -44,7 +46,14 @@ struct Args {
   }
   [[nodiscard]] std::uint64_t number(const std::string& key, std::uint64_t fallback = 0) const {
     if (!has(key)) return fallback;
-    return std::strtoull(flags.at(key).c_str(), nullptr, 10);
+    const std::string& text = flags.at(key);
+    std::uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+      // Read as zero it would name nothing, or everything.
+      throw std::invalid_argument("--" + key + " expects a number, not '" + text + "'");
+    }
+    return value;
   }
 };
 
@@ -120,6 +129,17 @@ void emit_failure(const Status& status) {
   std::fflush(stdout);
 }
 
+/// The value of a policy option. A value that is not known is refused: a policy
+/// other than the one asked for must not be put in force silently.
+template <typename Parse>
+auto policy_value(const Args& args, const std::string& key, Parse parse) {
+  const auto parsed = parse(args.get(key));
+  if (!parsed.has_value()) {
+    throw std::invalid_argument("--" + key + " does not accept '" + args.get(key) + "'");
+  }
+  return parsed.value();
+}
+
 coherence::CoherencePolicy build_policy(const Args& args) {
   const std::string model = args.get("consistency", "strict");
   coherence::CoherencePolicy policy = [&] {
@@ -128,23 +148,22 @@ coherence::CoherencePolicy build_policy(const Args& args) {
     if (model == "eventual") {
       return coherence::eventual_policy(args.number("stale-bound", 8), "cli");
     }
+    if (model != "strict") {
+      throw std::invalid_argument("--consistency does not accept '" + model + "'");
+    }
     return coherence::strict_policy("cli");
   }();
   if (args.has("stale-read")) {
-    const auto parsed = coherence::parse_stale_read_policy(args.get("stale-read"));
-    if (parsed.has_value()) policy.stale_read_policy = parsed.value();
+    policy.stale_read_policy = policy_value(args, "stale-read", coherence::parse_stale_read_policy);
   }
   if (args.has("durability")) {
-    const auto parsed = coherence::parse_publication_durability(args.get("durability"));
-    if (parsed.has_value()) policy.publication_durability = parsed.value();
+    policy.publication_durability = policy_value(args, "durability", coherence::parse_publication_durability);
   }
   if (args.has("ownership")) {
-    const auto parsed = coherence::parse_write_ownership_mode(args.get("ownership"));
-    if (parsed.has_value()) policy.write_ownership = parsed.value();
+    policy.write_ownership = policy_value(args, "ownership", coherence::parse_write_ownership_mode);
   }
   if (args.has("recovery")) {
-    const auto parsed = coherence::parse_recovery_policy(args.get("recovery"));
-    if (parsed.has_value()) policy.recovery_policy = parsed.value();
+    policy.recovery_policy = policy_value(args, "recovery", coherence::parse_recovery_policy);
   }
   if (policy.stale_read_policy == coherence::StaleReadPolicy::Never &&
       policy.consistency == coherence::ConsistencyModel::Eventual) {
@@ -223,13 +242,20 @@ bool initialise_remote(Remote& state, const Args& args) {
   // Read-only commands run as an observer session; commands that change state
   // run as a real participant.
   const std::string group = args.positional.empty() ? std::string() : args.positional[0];
-  const bool mutating = group == "object" || group == "domain" || group == "region" ||
+  const std::string verb = args.positional.size() > 1 ? args.positional[1] : std::string();
+  const bool inspecting = verb == "list" || verb == "show";
+  const bool mutating = !inspecting &&
+                       (group == "object" || group == "domain" || group == "region" ||
                         group == "acquire" || group == "mark-dirty" || group == "publish" ||
                         group == "invalidate" || group == "ack-invalidation" ||
                         group == "sync-begin" || group == "sync-complete" || group == "sync-fail" ||
-                        group == "release" || group == "revalidate" || group == "participant";
+                        group == "release" || group == "revalidate" || group == "participant");
   options.observer = !mutating;
-  options.participant_name = args.get("name", "cli-inspector");
+  // These commands use --name for what they create. Taken for the participant as
+  // well, it would replace a live participant of that name and fence it.
+  const bool names_other = (group == "object" || group == "domain") ? verb == "create"
+                                                                    : group == "region";
+  options.participant_name = names_other ? "cli-inspector" : args.get("name", "cli-inspector");
   options.boot = coherence::generate_participant_boot_id();
   options.node_label = "cli";
   const Status connected = state.client.connect_and_handshake(options);
@@ -278,15 +304,20 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (args.has("coordinator")) {
-    Remote remote;
-    if (!initialise_remote(remote, args)) return 1;
-    const int code = run_remote(remote, args);
-    (void)remote.client.close();
-    return code;
-  }
+  try {
+    if (args.has("coordinator")) {
+      Remote remote;
+      if (!initialise_remote(remote, args)) return 1;
+      const int code = run_remote(remote, args);
+      (void)remote.client.close();
+      return code;
+    }
 
-  Embedded embedded;
-  if (!initialise_embedded(embedded, args)) return 1;
-  return run_embedded(embedded, args);
+    Embedded embedded;
+    if (!initialise_embedded(embedded, args)) return 1;
+    return run_embedded(embedded, args);
+  } catch (const std::invalid_argument& error) {
+    emit_failure(Status(StatusCode::InvalidArgument, error.what()));
+    return 2;
+  }
 }

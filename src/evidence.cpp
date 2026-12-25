@@ -2,18 +2,6 @@
 #include "coherence/evidence.hpp"
 
 namespace coherence {
-namespace {
-
-FreshnessAssessment verdict(FreshnessVerdict v, StatusCode reason, std::string rationale) {
-  FreshnessAssessment out;
-  out.verdict = v;
-  out.reason = reason;
-  out.rationale = std::move(rationale);
-  return out;
-}
-
-} // namespace
-
 std::string_view to_token(FreshnessVerdict value) noexcept {
   switch (value) {
     case FreshnessVerdict::Fresh: return "fresh";

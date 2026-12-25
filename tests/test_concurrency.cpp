@@ -101,7 +101,7 @@ CF_TEST(many_concurrent_readers_observe_consistent_decisions) {
     threads.emplace_back([&, t] {
       for (int i = 0; i < 400; ++i) {
         coherence::ReadRequest request;
-        request.context = world.context(world.participants[t % 2]);
+        request.context = world.context(world.participants[static_cast<std::size_t>(t) % 2]);
         request.region =
             (i % 3 == 0) ? world.regions[0].id : coherence::RegionId::nil();
         request.require_current = true;
@@ -126,7 +126,7 @@ CF_TEST(competing_writers_never_both_hold_authority) {
   SharedWorld world(4, 4);
   for (std::size_t i = 0; i < world.regions.size(); ++i) {
     coherence::RevalidateRequest revalidate;
-    revalidate.context = world.context(world.participants[i % world.participants.size()]);
+    revalidate.context = world.context(world.participants[static_cast<std::size_t>(i) % world.participants.size()]);
     revalidate.region = world.regions[i].id;
     revalidate.region_generation = world.regions[i].generation;
     revalidate.observed_version = coherence::VersionId::from_value(1);
@@ -143,8 +143,8 @@ CF_TEST(competing_writers_never_both_hold_authority) {
   for (int t = 0; t < 8; ++t) {
     threads.emplace_back([&, t] {
       coherence::WriteRequest request;
-      request.context = world.context(world.participants[t % world.participants.size()]);
-      const coherence::RegionRecord& region = world.regions[t % world.regions.size()];
+      request.context = world.context(world.participants[static_cast<std::size_t>(t) % world.participants.size()]);
+      const coherence::RegionRecord& region = world.regions[static_cast<std::size_t>(t) % world.regions.size()];
       request.region = region.id;
       request.region_generation = region.generation;
       const auto result = world.engine->acquire_write(request);
@@ -195,9 +195,13 @@ CF_TEST(no_reader_ever_observes_an_uncommitted_version) {
   std::vector<std::thread> readers;
   for (int t = 0; t < 4; ++t) {
     readers.emplace_back([&] {
-      while (!stop.load()) {
+      // The last read begins after the last commit, so every reader has seen it
+      // by the time it ends, however late the thread was started.
+      for (bool last = false; !last;) {
+        last = stop.load(std::memory_order_acquire);
         coherence::ReadRequest request;
         request.context = world.context(world.participants[1]);
+        const std::uint64_t previous = observed_max.load(std::memory_order_acquire);
         const auto decision = world.engine->acquire_read(request);
         if (!decision.has_value()) {
           violations.fetch_add(1);
@@ -208,9 +212,12 @@ CF_TEST(no_reader_ever_observes_an_uncommitted_version) {
         // A reader may legitimately miss intermediate versions.
         const std::uint64_t version = decision.value().authoritative_version.value();
         if (version > reserved.load(std::memory_order_acquire)) violations.fetch_add(1);
-        const std::uint64_t previous = observed_max.load(std::memory_order_acquire);
+        // What another reader had seen before this read began is a lower bound.
         if (version < previous) violations.fetch_add(1);
-        if (version > previous) observed_max.store(version, std::memory_order_release);
+        std::uint64_t highest = previous;
+        while (version > highest &&
+               !observed_max.compare_exchange_weak(highest, version, std::memory_order_acq_rel)) {
+        }
       }
     });
   }
@@ -373,10 +380,12 @@ CF_TEST(policy_mutation_during_reads_is_serialized_against_decisions) {
   SharedWorld world(2, 2);
   std::atomic<bool> stop{false};
   std::atomic<int> failures{0};
+  std::atomic<std::uint64_t> in_force{0};
   std::thread reader([&] {
     while (!stop.load()) {
       coherence::ReadRequest request;
       request.context = world.context(world.participants[0]);
+      const std::uint64_t before = in_force.load(std::memory_order_acquire);
       const auto decision = world.engine->acquire_read(request);
       if (!decision.has_value()) {
         failures.fetch_add(1);
@@ -384,11 +393,13 @@ CF_TEST(policy_mutation_during_reads_is_serialized_against_decisions) {
       }
       // Either the decision was made under the current policy generation, or it
       // was refused for carrying a stale one. Nothing else is acceptable.
+      // The policy may change again before the result is examined, so the
+      // decision is held against what was in force before it and after it.
       if (decision.value().reason != coherence::StatusCode::StalePolicy) {
+        const std::uint64_t used = decision.value().context.policy_generation.value();
         const auto object = world.engine->get_object(world.object);
-        if (object.has_value() &&
-            decision.value().context.policy_generation != object.value().policy_generation &&
-            decision.value().reason != coherence::StatusCode::Ok) {
+        if (used < before ||
+            (object.has_value() && used > object.value().policy_generation.value())) {
           failures.fetch_add(1);
         }
       }
@@ -402,7 +413,11 @@ CF_TEST(policy_mutation_during_reads_is_serialized_against_decisions) {
                                                   : coherence::strict_policy("flip");
     const auto updated = world.engine->set_policy(world.object, object.value().generation,
                                                   object.value().policy_generation, next);
-    if (!updated.has_value()) failures.fetch_add(1);
+    if (!updated.has_value()) {
+      failures.fetch_add(1);
+      continue;
+    }
+    in_force.store(updated.value().policy_generation.value(), std::memory_order_release);
   }
   stop.store(true);
   reader.join();
@@ -420,7 +435,7 @@ CF_TEST(fencing_during_traffic_is_safe_and_repeatable) {
     threads.emplace_back([&, t] {
       while (!stop.load()) {
         coherence::ReadRequest request;
-        request.context = world.context(world.participants[t % world.participants.size()]);
+        request.context = world.context(world.participants[static_cast<std::size_t>(t) % world.participants.size()]);
         const auto decision = world.engine->acquire_read(request);
         if (!decision.has_value()) {
           const auto code = decision.status().code();
@@ -436,7 +451,7 @@ CF_TEST(fencing_during_traffic_is_safe_and_repeatable) {
   context.phase("FENCE");
   for (int i = 0; i < 200; ++i) {
     const coherence::ParticipantRecord& target =
-        world.participants[i % world.participants.size()];
+        world.participants[static_cast<std::size_t>(i) % world.participants.size()];
     (void)world.engine->fence_participant(target.id, world.engine->epoch(), "concurrency fence");
   }
   stop.store(true);
@@ -455,7 +470,7 @@ CF_TEST(concurrent_registration_and_shutdown_are_serialized) {
   for (int t = 0; t < 4; ++t) {
     threads.emplace_back([&, t] {
       for (int i = 0; i < 200; ++i) {
-        const coherence::ParticipantRecord& owner = world.participants[t % 2];
+        const coherence::ParticipantRecord& owner = world.participants[static_cast<std::size_t>(t) % 2];
         coherence::RegionRegistration registration;
         registration.context = world.context(owner);
         registration.domain = world.domain;

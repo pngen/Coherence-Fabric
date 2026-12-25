@@ -20,6 +20,7 @@ using engine_detail::Resolved;
 using engine_detail::resolve_internal_locked;
 using engine_detail::resolve_locked;
 using engine_detail::resolve_region_locked;
+using engine_detail::UndoLog;
 
 // ---------------------------------------------------------------------------
 // Dirty state
@@ -84,6 +85,32 @@ Result<DirtyCondition> CoherenceEngine::mark_dirty(const DirtyRequest& request) 
     impl_->record_decision(DecisionKind::MarkDirty, context, failure.code(), failure.to_string());
     return Result<DirtyCondition>::failure(failure);
   }
+  const CoherencePolicy* policy = policy_locked(*impl_, object);
+  if (!region->declared_writable || policy == nullptr ||
+      policy->write_ownership != WriteOwnershipMode::SingleWriterExclusive) {
+    // The policy may have changed since the authority was granted.
+    const Status failure = Status(StatusCode::NotWriteAuthorized,
+                                  region->declared_writable
+                                      ? "the active policy does not permit writes to this object"
+                                      : "the region was declared read-only when it was registered");
+    impl_->record_decision(DecisionKind::MarkDirty, context, failure.code(), failure.to_string());
+    return Result<DirtyCondition>::failure(failure);
+  }
+  if (object.publication_state == PublicationState::PendingDurable) {
+    // The version being made durable would otherwise be recorded as the
+    // contents of a replica that was modified again in the meantime.
+    const Status failure = Status(StatusCode::InvalidState,
+                                  "a publication of this object is still being made durable");
+    impl_->record_decision(DecisionKind::MarkDirty, context, failure.code(), failure.to_string());
+    return Result<DirtyCondition>::failure(failure);
+  }
+  if (region->invalidation_pending) {
+    const Status failure =
+        Status(StatusCode::InvalidationOutstanding,
+               "an invalidation of this replica is outstanding; acknowledge it first");
+    impl_->record_decision(DecisionKind::MarkDirty, context, failure.code(), failure.to_string());
+    return Result<DirtyCondition>::failure(failure);
+  }
   if (region->state != CoherenceState::Current && region->state != CoherenceState::Dirty) {
     const Status failure =
         Status(StatusCode::SyncRequired,
@@ -101,6 +128,9 @@ Result<DirtyCondition> CoherenceEngine::mark_dirty(const DirtyRequest& request) 
   }
 
   impl_->tick();
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, object.id);
+  undo.keep(impl_->regions, region->id);
   region->dirty = DirtyCondition::DirtyUnpublished;
   region->dirty_base_version = request.base_version;
   region->dirty_published = false;
@@ -117,7 +147,10 @@ Result<DirtyCondition> CoherenceEngine::mark_dirty(const DirtyRequest& request) 
   push_object_entry(entries, object);
   push_region_entry(entries, *region);
   Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) return Result<DirtyCondition>::failure(written);
+  if (!written.ok()) {
+    undo.run();
+    return Result<DirtyCondition>::failure(written);
+  }
 
   impl_->record_decision(DecisionKind::MarkDirty, context, StatusCode::Ok,
                          "replica marked dirty against base version " +
@@ -130,6 +163,7 @@ Result<DirtyCondition> CoherenceEngine::mark_dirty(const DirtyRequest& request) 
 // ---------------------------------------------------------------------------
 Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationRequest& request) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  engine_detail::forget_settled_records_locked(*impl_);
   ObjectRecord* object = nullptr;
   Status authority = resolve_internal_locked(*impl_, request.context, object);
   InvalidationOutcome outcome;
@@ -231,6 +265,14 @@ Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationReques
     return Result<InvalidationOutcome>::success(outcome);
   }
 
+  if (region.dirty == DirtyCondition::DirtyUnpublished || region.state == CoherenceState::Dirty) {
+    // The only copy of an unpublished modification is given up by its holder,
+    // through a publication or a release, and never from the outside.
+    return Result<InvalidationOutcome>::failure(
+        Status(StatusCode::DirtyUnpublished,
+               "a replica holding an unpublished modification cannot be invalidated",
+               region.id.to_string()));
+  }
   // Idempotency: an already acknowledged invalidation for the same target is a
   // successful replay, not a second effect.
   for (const InvalidationId id : object->outstanding_invalidations) {
@@ -250,7 +292,16 @@ Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationReques
     }
   }
 
+  if (request.acknowledgement_required &&
+      object->outstanding_invalidations.size() >= impl_->config.max_outstanding_invalidations) {
+    return Result<InvalidationOutcome>::failure(
+        Status(StatusCode::CapacityExceeded, "outstanding invalidation capacity reached",
+               std::to_string(impl_->config.max_outstanding_invalidations)));
+  }
   impl_->tick();
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, object->id);
+  undo.keep(impl_->regions, region.id);
   InvalidationRecord record;
   record.id = InvalidationId::from_value(impl_->next_invalidation_id++);
   record.object = object->id;
@@ -284,7 +335,9 @@ Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationReques
     // record is settled in the same transaction.
     record.state = InvalidationState::Acknowledged;
     record.settled_sequence = impl_->sequence;
-    region.state = region.version.defined() ? CoherenceState::Stale : CoherenceState::Invalid;
+    // Contents that were never established do not become stale ones.
+    region.state = engine_detail::holds_established_contents(region) ? CoherenceState::Stale
+                                                                     : CoherenceState::Invalid;
     region.evidence = EvidenceId::nil();
     region.evidence_generation = EvidenceGeneration::nil();
     region.invalidation_pending = false;
@@ -296,7 +349,7 @@ Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationReques
         std::remove(object->outstanding_invalidations.begin(),
                     object->outstanding_invalidations.end(), record.id),
         object->outstanding_invalidations.end());
-    impl_->recompute_authority_locked(*object);
+    engine_detail::release_reads_of_region_locked(*impl_, region);
     JournalEntry settled;
     settled.kind = JournalEntryKind::UpsertInvalidation;
     settled.invalidation = record;
@@ -313,8 +366,10 @@ Result<InvalidationOutcome> CoherenceEngine::invalidate(const InvalidationReques
   }
 
   Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) return Result<InvalidationOutcome>::failure(written);
-
+  if (!written.ok()) {
+    undo.run();
+    return Result<InvalidationOutcome>::failure(written);
+  }
   impl_->invalidations[record.id] = record;
   outcome.invalidation = record.id;
   outcome.state = record.state;
@@ -390,43 +445,53 @@ Result<InvalidationOutcome> CoherenceEngine::acknowledge_invalidation(
     return Result<InvalidationOutcome>::success(outcome);
   }
 
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->invalidations, record.id);
+  undo.keep(impl_->objects, object.id);
+  undo.keep(impl_->regions, record.region);
   const auto region_it = impl_->regions.find(record.region);
   if (region_it == impl_->regions.end()) {
     // The replica disappeared. The invalidation is satisfied vacuously and is
     // never applied to a later incarnation.
-    record.state = InvalidationState::Superseded;
-    record.settled_sequence = impl_->sequence;
-    record.rationale = "target replica no longer exists";
-    object.outstanding_invalidations.erase(
-        std::remove(object.outstanding_invalidations.begin(),
-                    object.outstanding_invalidations.end(), record.id),
-        object.outstanding_invalidations.end());
+    engine_detail::settle_invalidation_locked(*impl_, record, InvalidationState::Superseded,
+                                              "target replica no longer exists");
     impl_->recompute_authority_locked(object);
     JournalEntry entry;
     entry.kind = JournalEntryKind::UpsertInvalidation;
     entry.invalidation = record;
     Status written = impl_->append_locked(entry);
-    if (!written.ok()) return Result<InvalidationOutcome>::failure(written);
+    if (!written.ok()) {
+      undo.run();
+      return Result<InvalidationOutcome>::failure(written);
+    }
     outcome.state = record.state;
     outcome.reason = StatusCode::Ok;
     outcome.rationale = record.rationale;
     return Result<InvalidationOutcome>::success(outcome);
   }
   RegionRecord& region = region_it->second;
+  if (acknowledgement.region_generation != record.region_generation ||
+      acknowledgement.replica_generation != record.replica_generation) {
+    // An acknowledgement for another generation says nothing about this one. It
+    // must not settle the invalidation while the replica still counts as valid.
+    const Status failure = Status(
+        acknowledgement.region_generation != record.region_generation
+            ? StatusCode::StaleRegionGeneration
+            : StatusCode::StaleReplicaGeneration,
+        "the acknowledgement names a generation the invalidation does not target",
+        "target_region_generation=" + record.region_generation.to_string() +
+            " target_replica_generation=" + record.replica_generation.to_string());
+    outcome.reason = failure.code();
+    outcome.rationale = failure.to_string();
+    return Result<InvalidationOutcome>::failure(failure);
+  }
   if (region.generation != record.region_generation ||
-      region.replica_generation != record.replica_generation ||
-      region.generation != acknowledgement.region_generation ||
-      region.replica_generation != acknowledgement.replica_generation) {
+      region.replica_generation != record.replica_generation) {
     // The replica was replaced. The acknowledgement belongs to a generation
     // that no longer exists and must not affect the replacement.
-    record.state = InvalidationState::Superseded;
-    record.settled_sequence = impl_->sequence;
-    record.rationale =
-        "the targeted replica generation was replaced before the acknowledgement arrived";
-    object.outstanding_invalidations.erase(
-        std::remove(object.outstanding_invalidations.begin(),
-                    object.outstanding_invalidations.end(), record.id),
-        object.outstanding_invalidations.end());
+    engine_detail::settle_invalidation_locked(
+        *impl_, record, InvalidationState::Superseded,
+        "the targeted replica generation was replaced before the acknowledgement arrived");
     impl_->recompute_authority_locked(object);
     std::vector<JournalEntry> entries;
     JournalEntry entry;
@@ -435,7 +500,10 @@ Result<InvalidationOutcome> CoherenceEngine::acknowledge_invalidation(
     entries.push_back(std::move(entry));
     push_object_entry(entries, object);
     Status written = impl_->append_many_locked(entries);
-    if (!written.ok()) return Result<InvalidationOutcome>::failure(written);
+    if (!written.ok()) {
+      undo.run();
+      return Result<InvalidationOutcome>::failure(written);
+    }
     outcome.state = record.state;
     outcome.reason = StatusCode::Ok;
     outcome.rationale = record.rationale;
@@ -450,7 +518,12 @@ Result<InvalidationOutcome> CoherenceEngine::acknowledge_invalidation(
                                   : region.version;
   // The invalidated replica may hold bytes, but those bytes are no longer a
   // source of truth and may not satisfy a current read.
-  region.state = region.version.defined() ? CoherenceState::Stale : CoherenceState::Invalid;
+  if (!is_legal_coherence_transition(region.state, CoherenceState::Invalid)) {
+    // Retired meanwhile; there is nothing left to invalidate.
+  } else {
+    region.state = engine_detail::holds_established_contents(region) ? CoherenceState::Stale
+                                                                     : CoherenceState::Invalid;
+  }
   region.evidence = EvidenceId::nil();
   region.evidence_generation = EvidenceGeneration::nil();
   region.invalidation_pending = false;
@@ -462,7 +535,7 @@ Result<InvalidationOutcome> CoherenceEngine::acknowledge_invalidation(
       std::remove(object.outstanding_invalidations.begin(), object.outstanding_invalidations.end(),
                   record.id),
       object.outstanding_invalidations.end());
-  impl_->recompute_authority_locked(object);
+  engine_detail::release_reads_of_region_locked(*impl_, region);
   object.updated_sequence = impl_->sequence;
 
   std::vector<JournalEntry> entries;
@@ -473,8 +546,10 @@ Result<InvalidationOutcome> CoherenceEngine::acknowledge_invalidation(
   push_region_entry(entries, region);
   push_object_entry(entries, object);
   Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) return Result<InvalidationOutcome>::failure(written);
-
+  if (!written.ok()) {
+    undo.run();
+    return Result<InvalidationOutcome>::failure(written);
+  }
   outcome.state = record.state;
   outcome.reason = StatusCode::Ok;
   outcome.rationale = "invalidation acknowledged and applied to the targeted replica generation";
@@ -534,6 +609,12 @@ Result<RegionRecord> CoherenceEngine::revalidate_region(const RevalidateRequest&
   }
 
   const VersionId authoritative = resolved.object->authoritative_version;
+  if (authoritative.defined() && request.observed_version > authoritative) {
+    return Result<RegionRecord>::failure(Status(
+        StatusCode::StalePublication, "the observed version was never published",
+        "observed=" + request.observed_version.to_string() +
+            " authoritative=" + authoritative.to_string()));
+  }
   const bool matches_authoritative = authoritative.defined() &&
                                      request.observed_version == authoritative;
   const bool establishes_initial = !authoritative.defined();
@@ -579,10 +660,11 @@ Result<RegionRecord> CoherenceEngine::revalidate_region(const RevalidateRequest&
       resolved.object->id, resolved.object->generation, region->id, region->generation,
       request.observed_version, request.content);
 
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->regions, region->id);
   region->version = request.observed_version;
   region->ownership_generation = resolved.object->ownership_generation;
-  region->evidence = evidence.id;
-  region->evidence_generation = evidence.generation;
+  impl_->attach_evidence_locked(*region, evidence);
   region->updated_sequence = impl_->sequence;
   if (request.content.defined) region->content = request.content;
   if (matches_authoritative || establishes_initial) {
@@ -600,8 +682,15 @@ Result<RegionRecord> CoherenceEngine::revalidate_region(const RevalidateRequest&
   entry.kind = JournalEntryKind::UpsertRegion;
   entry.region = *region;
   Status written = impl_->append_locked(entry);
-  if (!written.ok()) return Result<RegionRecord>::failure(written);
-
+  if (!written.ok()) {
+    undo.run();
+    return Result<RegionRecord>::failure(written);
+  }
+  if (region->state == CoherenceState::Current) {
+    engine_detail::note_current_locked(*resolved.object, region->id);
+  } else {
+    engine_detail::release_reads_of_region_locked(*impl_, *region);
+  }
   const RegionRecord copy = *region;
   const DecisionContext context = impl_->make_context(
       request.context, resolved.object->id, resolved.object->generation,

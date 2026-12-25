@@ -27,6 +27,9 @@ constexpr native_socket_t kInvalidSocket = INVALID_SOCKET;
 #  include <unistd.h>
 using native_socket_t = int;
 constexpr native_socket_t kInvalidSocket = -1;
+#  if !defined(MSG_NOSIGNAL)
+#    define MSG_NOSIGNAL 0
+#  endif
 #endif
 
 namespace coherence {
@@ -50,6 +53,28 @@ Status last_socket_error(StatusCode code, const char* what) {
 }
 
 bool socket_valid(native_socket_t handle) noexcept { return handle != kInvalidSocket; }
+
+#if defined(_WIN32)
+using address_length_t = int;
+bool interrupted() noexcept { return false; }
+#else
+using address_length_t = socklen_t;
+/// A signal that arrived during the call is no failure of the connection.
+bool interrupted() noexcept { return errno == EINTR; }
+#endif
+
+/// A port is decimal digits and nothing else.
+bool parse_port(std::string_view text, std::uint16_t& port) noexcept {
+  if (text.empty() || text.size() > 5) return false;
+  std::uint32_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10 + static_cast<std::uint32_t>(c - '0');
+  }
+  if (value == 0 || value > 65535) return false;
+  port = static_cast<std::uint16_t>(value);
+  return true;
+}
 
 } // namespace
 
@@ -107,7 +132,7 @@ Result<Socket> Socket::connect(const std::string& host, std::uint16_t port) {
     const native_socket_t handle =
         ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
     if (!socket_valid(handle)) continue;
-    if (::connect(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0) {
+    if (::connect(handle, entry->ai_addr, static_cast<address_length_t>(entry->ai_addrlen)) == 0) {
       socket.handle_ = static_cast<std::uintptr_t>(handle);
       break;
     }
@@ -144,8 +169,10 @@ Status Socket::send_all(ByteSpan data) {
 #if defined(_WIN32)
     const int sent = ::send(handle, cursor, chunk, 0);
 #else
-    const int sent = static_cast<int>(::send(handle, cursor, static_cast<std::size_t>(chunk), 0));
+    const int sent =
+        static_cast<int>(::send(handle, cursor, static_cast<std::size_t>(chunk), MSG_NOSIGNAL));
 #endif
+    if (sent < 0 && interrupted()) continue;
     if (sent <= 0) {
       return last_socket_error(StatusCode::TransportFailure, "send failed");
     }
@@ -172,6 +199,7 @@ Status Socket::recv_exact(MutableByteSpan out) {
     if (received == 0) {
       return Status(StatusCode::ConnectionClosed, "the peer closed the connection");
     }
+    if (received < 0 && interrupted()) continue;
     if (received < 0) {
       return last_socket_error(StatusCode::TransportFailure, "receive failed");
     }
@@ -273,10 +301,17 @@ Result<Listener> Listener::bind(const std::string& host, std::uint16_t port, int
     const native_socket_t handle =
         ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
     if (!socket_valid(handle)) continue;
-    const int reuse = 1;
-    (void)::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
-                       reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    if (::bind(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) != 0) {
+    // On Windows SO_REUSEADDR lets a second process bind a port that is in use
+    // and take its connections. A listener has its port to itself there.
+    const int enabled = 1;
+#if defined(_WIN32)
+    const int option = SO_EXCLUSIVEADDRUSE;
+#else
+    const int option = SO_REUSEADDR;
+#endif
+    (void)::setsockopt(handle, SOL_SOCKET, option, reinterpret_cast<const char*>(&enabled),
+                       sizeof(enabled));
+    if (::bind(handle, entry->ai_addr, static_cast<address_length_t>(entry->ai_addrlen)) != 0) {
       last = last_socket_error(StatusCode::TransportFailure, "bind failed");
 #if defined(_WIN32)
       ::closesocket(handle);
@@ -295,7 +330,7 @@ Result<Listener> Listener::bind(const std::string& host, std::uint16_t port, int
       continue;
     }
     ::sockaddr_storage bound{};
-    int bound_length = static_cast<int>(sizeof(bound));
+    address_length_t bound_length = static_cast<address_length_t>(sizeof(bound));
     if (::getsockname(handle, reinterpret_cast<::sockaddr*>(&bound), &bound_length) == 0) {
       if (bound.ss_family == AF_INET) {
         listener.port_ = ::ntohs(reinterpret_cast<::sockaddr_in*>(&bound)->sin_port);
@@ -314,7 +349,7 @@ Result<Socket> Listener::accept() {
     return Result<Socket>::failure(Status(StatusCode::TransportFailure, "listener is closed"));
   }
   ::sockaddr_storage address{};
-  int length = static_cast<int>(sizeof(address));
+  address_length_t length = static_cast<address_length_t>(sizeof(address));
   const native_socket_t handle =
       ::accept(static_cast<native_socket_t>(handle_), reinterpret_cast<::sockaddr*>(&address),
                &length);
@@ -406,12 +441,10 @@ Result<std::pair<std::string, std::uint16_t>> parse_endpoint(std::string_view te
             Status(StatusCode::InvalidArgument, "unexpected characters after the bracketed host"));
       }
       const std::string port_text(text.substr(close + 2));
-      const long parsed = std::strtol(port_text.c_str(), nullptr, 10);
-      if (parsed <= 0 || parsed > 65535) {
+      if (!parse_port(port_text, port)) {
         return Result<std::pair<std::string, std::uint16_t>>::failure(
             Status(StatusCode::InvalidArgument, "port is out of range", port_text));
       }
-      port = static_cast<std::uint16_t>(parsed);
     }
   } else {
     const std::size_t colon = text.rfind(':');
@@ -419,13 +452,16 @@ Result<std::pair<std::string, std::uint16_t>> parse_endpoint(std::string_view te
       host.assign(text);
     } else {
       host.assign(text.substr(0, colon));
+      if (host.find(':') != std::string::npos) {
+        return Result<std::pair<std::string, std::uint16_t>>::failure(
+            Status(StatusCode::InvalidArgument, "an IPv6 host must be written in brackets",
+                   std::string(text)));
+      }
       const std::string port_text(text.substr(colon + 1));
-      const long parsed = std::strtol(port_text.c_str(), nullptr, 10);
-      if (parsed <= 0 || parsed > 65535) {
+      if (!parse_port(port_text, port)) {
         return Result<std::pair<std::string, std::uint16_t>>::failure(
             Status(StatusCode::InvalidArgument, "port is out of range", port_text));
       }
-      port = static_cast<std::uint16_t>(parsed);
     }
   }
   if (host.empty()) host = "127.0.0.1";

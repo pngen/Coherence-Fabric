@@ -85,6 +85,15 @@ struct CoherenceEngine::Impl {
   /// durable, and can never drop a durable one.
   std::map<PublicationId, PendingPublication> in_flight_publications;
 
+  /// How and when the evidence a replica carries was produced. Kept apart from
+  /// the region record because its update sequence also moves for changes that
+  /// are no observation.
+  struct EvidenceSource {
+    EvidenceKind kind = EvidenceKind::None;
+    OperationSequence sequence;
+  };
+  std::map<RegionId, EvidenceSource> evidence_sources;
+
   // --- identity allocation -------------------------------------------------
   std::uint64_t next_domain_id = 1;
   std::uint64_t next_participant_id = 1;
@@ -109,6 +118,9 @@ struct CoherenceEngine::Impl {
   std::uint64_t compaction_threshold_bytes = 8ull * 1024 * 1024;
   std::uint64_t journal_bytes_at_last_compaction = 0;
   bool store_healthy = true;
+  /// Set when a change took effect although its record could not be written, as
+  /// a fence does. The next durable write brings the whole live state along.
+  bool durable_behind = false;
   bool recovery_performed = false;
   RecoveryReport recovery_report;
 
@@ -145,11 +157,11 @@ struct CoherenceEngine::Impl {
   Status append_locked(const JournalEntry& entry);
   Status append_many_locked(const std::vector<JournalEntry>& entries);
   Status maybe_compact_locked();
-  void compact_locked();
+  /// Write the whole live state as a new snapshot after a lost record.
+  Status catch_up_locked();
   [[nodiscard]] DurableImage snapshot_image_locked() const;
-  void upsert_durable_region_locked(const RegionRecord& record);
-  void upsert_durable_object_locked(const ObjectRecord& record);
-  void upsert_durable_participant_locked(const ParticipantRecord& record);
+  /// Attach an observation to the replica it is about.
+  void attach_evidence_locked(RegionRecord& region, const EvidenceRecord& evidence);
 
   void retotal_participant_regions_locked();
   /// Release the name a replica occupied so that a replacement incarnation can

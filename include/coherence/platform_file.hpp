@@ -57,6 +57,9 @@ struct COHERENCE_API FileReadResult {
 [[nodiscard]] COHERENCE_API Status atomic_replace_file(const std::filesystem::path& path,
                                                        ByteSpan data);
 
+/// Cut an existing file to the given size and flush it.
+[[nodiscard]] COHERENCE_API Status truncate_file(const std::filesystem::path& path,
+                                                 std::uint64_t size);
 [[nodiscard]] COHERENCE_API Status ensure_directory(const std::filesystem::path& path);
 [[nodiscard]] COHERENCE_API bool path_exists(const std::filesystem::path& path);
 [[nodiscard]] COHERENCE_API std::optional<std::uint64_t> query_file_size(

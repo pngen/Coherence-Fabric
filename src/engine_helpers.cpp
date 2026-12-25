@@ -1,6 +1,8 @@
 // Coherence Fabric -- Apache License 2.0 -- Copyright 2026 Summon Software Labs.
 #include "engine_helpers.hpp"
 
+#include "coherence/codec.hpp"
+
 #include <algorithm>
 #include <string>
 
@@ -122,6 +124,87 @@ bool is_synthetic_domain(MemoryDomain domain) noexcept {
   return domain == MemoryDomain::Synthetic || domain == MemoryDomain::CxlClass;
 }
 
+std::string bounded_text(std::string text) {
+  const std::size_t limit = default_decode_limits().max_text;
+  if (text.size() > limit) text.resize(limit);
+  return text;
+}
+
+bool holds_established_contents(const RegionRecord& region) noexcept {
+  return region.version.defined() &&
+         (region.state == CoherenceState::Current || region.state == CoherenceState::Stale);
+}
+
+void settle_invalidation_locked(CoherenceEngine::Impl& state, InvalidationRecord& record,
+                                InvalidationState outcome, std::string rationale) {
+  record.state = outcome;
+  record.settled_sequence = state.sequence;
+  record.rationale = std::move(rationale);
+  const auto object = state.objects.find(record.object);
+  if (object != state.objects.end()) {
+    auto& outstanding = object->second.outstanding_invalidations;
+    outstanding.erase(std::remove(outstanding.begin(), outstanding.end(), record.id),
+                      outstanding.end());
+  }
+  const auto region = state.regions.find(record.region);
+  if (region != state.regions.end() && region->second.pending_invalidation == record.id) {
+    region->second.invalidation_pending = false;
+    region->second.pending_invalidation = InvalidationId::nil();
+    region->second.pending_invalidation_target = RegionGeneration::nil();
+  }
+}
+
+void release_reads_of_region_locked(CoherenceEngine::Impl& state, const RegionRecord& region) {
+  const auto object = state.objects.find(region.object);
+  if (object == state.objects.end()) return;
+  for (ReadGrant& grant : object->second.reads) {
+    if (grant.region == region.id) grant.released = true;
+  }
+  state.recompute_authority_locked(object->second);
+}
+
+void note_current_locked(ObjectRecord& object, RegionId region) noexcept {
+  if (object.preferred_current_replica.defined() && region < object.preferred_current_replica) {
+    object.preferred_current_replica = region;
+  }
+}
+
+bool is_settled(SyncState state) noexcept {
+  return state == SyncState::Completed || state == SyncState::Failed ||
+         state == SyncState::Cancelled || state == SyncState::OutcomeUnknown;
+}
+
+void forget_settled_records_locked(CoherenceEngine::Impl& state) {
+  constexpr std::size_t kRetained = 65536;
+  const auto forget = [](auto& live, auto& durable, const auto& settled) {
+    if (live.size() < 2 * kRetained) return;
+    std::size_t surplus = live.size() - kRetained;
+    for (auto it = live.begin(); it != live.end() && surplus != 0;) {
+      if (!settled(it->second)) {
+        ++it;
+        continue;
+      }
+      durable.erase(it->first);
+      it = live.erase(it);
+      --surplus;
+    }
+  };
+  forget(state.invalidations, state.durable.invalidations, [](const InvalidationRecord& record) {
+    return record.state != InvalidationState::Requested;
+  });
+  forget(state.syncs, state.durable.syncs,
+         [](const SyncRecord& record) { return is_settled(record.state); });
+}
+
+bool may_read_contents(const ObjectRecord& object, const RegionRecord& region,
+                       const AuthorityContext& reader) noexcept {
+  if (!is_readable_state(region.state)) return false;
+  // Contents that belong to no version have nothing to be reported as.
+  if (region.state == CoherenceState::Stale && !region.version.defined()) return false;
+  return region.state != CoherenceState::Dirty ||
+         (object.writer == reader.participant && object.writer_boot == reader.boot);
+}
+
 FreshnessAssessment assess_region_locked(CoherenceEngine::Impl& state, const CoherencePolicy& policy,
                                          const RegionRecord& region) {
   EvidenceContext context;
@@ -138,7 +221,9 @@ FreshnessAssessment assess_region_locked(CoherenceEngine::Impl& state, const Coh
   if (region.evidence.defined()) {
     record.id = region.evidence;
     record.generation = region.evidence_generation;
-    record.kind = EvidenceKind::ByteComparison;
+    const auto source = state.evidence_sources.find(region.id);
+    record.kind = source != state.evidence_sources.end() ? source->second.kind
+                                                         : EvidenceKind::PersistedMetadata;
     record.evidence_class = region.evidence_class;
     record.participant = region.participant;
     record.boot = region.boot;
@@ -148,7 +233,8 @@ FreshnessAssessment assess_region_locked(CoherenceEngine::Impl& state, const Coh
     record.observed_version = region.version;
     record.observed_digest = region.content.digest;
     record.observed_crc32c = region.content.crc32c;
-    record.sequence = region.updated_sequence;
+    // The age runs from the observation, not from the last change of the record.
+    if (source != state.evidence_sources.end()) record.sequence = source->second.sequence;
     record.process_local = true;
   } else {
     record.id = EvidenceId::nil();
@@ -158,7 +244,7 @@ FreshnessAssessment assess_region_locked(CoherenceEngine::Impl& state, const Coh
 }
 
 RegionId select_read_region_locked(CoherenceEngine::Impl& state, ObjectRecord& object,
-                                   RegionId requested) {
+                                   RegionId requested, const AuthorityContext& reader) {
   if (requested.defined()) return requested;
   // Deterministic selection: lowest region identity that is current, else the
   // lowest region identity that holds any contents at all. Never dependent on
@@ -166,7 +252,8 @@ RegionId select_read_region_locked(CoherenceEngine::Impl& state, ObjectRecord& o
   //
   // The previously selected replica is re-validated first. This is an
   // accelerator only: if it is no longer current the selection falls back to a
-  // full scan, so a stale cache costs time and never changes the answer.
+  // full scan, and a replica with a lower identity replaces it when it becomes
+  // current, so a stale cache costs time and never changes the answer.
   if (object.preferred_current_replica.defined()) {
     const auto cached = state.regions.find(object.preferred_current_replica);
     if (cached != state.regions.end() && is_current_state(cached->second.state)) {
@@ -181,7 +268,9 @@ RegionId select_read_region_locked(CoherenceEngine::Impl& state, ObjectRecord& o
     if (it == state.regions.end()) continue;
     const CoherenceState st = it->second.state;
     if (is_current_state(st) && !best_current.defined()) best_current = id;
-    if (is_readable_state(st) && !best_readable.defined()) best_readable = id;
+    if (!best_readable.defined() && may_read_contents(object, it->second, reader)) {
+      best_readable = id;
+    }
   }
   if (best_current.defined()) {
     object.preferred_current_replica = best_current;
@@ -207,6 +296,26 @@ void add_read_grant_locked(CoherenceEngine::Impl& state, ObjectRecord& object,
   if (object.authority == AuthorityMode::ExclusiveWriter ||
       object.authority == AuthorityMode::TransferPending) {
     return;
+  }
+  // Released grants are remembered for a while, so that a repeated release is
+  // answered as such. They must not use up the room for live ones.
+  constexpr std::size_t kRememberedGrants = 64;
+  if (object.reads.size() >= std::min<std::uint64_t>(state.config.max_reads_per_object, 1024)) {
+    std::size_t released = static_cast<std::size_t>(
+        std::count_if(object.reads.begin(), object.reads.end(),
+                      [](const ReadGrant& grant) { return grant.released; }));
+    const std::uint64_t live = object.reads.size() - released;
+    // One place is kept free for the grant that is about to be added.
+    const std::uint64_t room = state.config.max_reads_per_object > live
+                                   ? state.config.max_reads_per_object - live - 1
+                                   : 0;
+    const std::size_t remembered =
+        std::min(kRememberedGrants, static_cast<std::size_t>(room));
+    object.reads.erase(std::remove_if(object.reads.begin(), object.reads.end(),
+                                      [&released, remembered](const ReadGrant& grant) {
+                                        return grant.released && released-- > remembered;
+                                      }),
+                       object.reads.end());
   }
   if (object.reads.size() >= state.config.max_reads_per_object) return;
   ReadGrant grant;

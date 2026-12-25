@@ -392,7 +392,9 @@ bool decode_object(ByteReader& r, ObjectRecord& out, const DecodeLimits& limits)
   if (!r.strong_id(value.preferred_current_replica)) return false;
   std::uint64_t replica_count = 0;
   if (!r.u64(replica_count)) return false;
-  if (replica_count > limits.max_collection) return false;
+  // Every element takes at least eight bytes, so the bytes that are present bound
+  // the count before anything is allocated for it.
+  if (replica_count > limits.max_collection || replica_count > r.remaining() / 8) return false;
   value.replicas.resize(static_cast<std::size_t>(replica_count));
   for (std::uint64_t i = 0; i < replica_count; ++i) {
     if (!r.strong_id(value.replicas[static_cast<std::size_t>(i)])) return false;
@@ -400,7 +402,9 @@ bool decode_object(ByteReader& r, ObjectRecord& out, const DecodeLimits& limits)
 
   std::uint64_t read_count = 0;
   if (!r.u64(read_count)) return false;
-  if (read_count > limits.max_collection) return false;
+  // Every element takes at least eight bytes, so the bytes that are present bound
+  // the count before anything is allocated for it.
+  if (read_count > limits.max_collection || read_count > r.remaining() / 8) return false;
   value.reads.resize(static_cast<std::size_t>(read_count));
   for (std::uint64_t i = 0; i < read_count; ++i) {
     if (!decode_read_grant(r, value.reads[static_cast<std::size_t>(i)])) return false;
@@ -408,7 +412,9 @@ bool decode_object(ByteReader& r, ObjectRecord& out, const DecodeLimits& limits)
 
   std::uint64_t invalidation_count = 0;
   if (!r.u64(invalidation_count)) return false;
-  if (invalidation_count > limits.max_collection) return false;
+  // Every element takes at least eight bytes, so the bytes that are present bound
+  // the count before anything is allocated for it.
+  if (invalidation_count > limits.max_collection || invalidation_count > r.remaining() / 8) return false;
   value.outstanding_invalidations.resize(static_cast<std::size_t>(invalidation_count));
   for (std::uint64_t i = 0; i < invalidation_count; ++i) {
     if (!r.strong_id(value.outstanding_invalidations[static_cast<std::size_t>(i)])) return false;
@@ -416,7 +422,9 @@ bool decode_object(ByteReader& r, ObjectRecord& out, const DecodeLimits& limits)
 
   std::uint64_t completed_count = 0;
   if (!r.u64(completed_count)) return false;
-  if (completed_count > limits.max_collection) return false;
+  // Every element takes at least eight bytes, so the bytes that are present bound
+  // the count before anything is allocated for it.
+  if (completed_count > limits.max_collection || completed_count > r.remaining() / 8) return false;
   value.completed_requests.resize(static_cast<std::size_t>(completed_count));
   for (std::uint64_t i = 0; i < completed_count; ++i) {
     CompletedPublicationRequest& entry = value.completed_requests[static_cast<std::size_t>(i)];

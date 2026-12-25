@@ -27,13 +27,13 @@ struct Session {
 
   explicit Session(const coherence::CoherencePolicy& policy, std::uint64_t length = 4096,
                    bool durable = false,
-                   const std::shared_ptr<coherence::DurableStore>& store = nullptr) {
-    config.enable_durability = durable || store != nullptr;
+                   const std::shared_ptr<coherence::DurableStore>& durable_store = nullptr) {
+    config.enable_durability = durable || durable_store != nullptr;
     engine = std::make_unique<coherence::CoherenceEngine>(config);
     // Durable state must be attached before anything is created, because
     // attaching it replaces the in-memory image with the durable one.
-    if (store != nullptr) {
-      auto attached = engine->attach_store(store);
+    if (durable_store != nullptr) {
+      auto attached = engine->attach_store(durable_store);
       if (!attached.has_value()) {
         say("durable store could not be attached: " + attached.status().to_string());
       }

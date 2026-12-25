@@ -19,6 +19,7 @@ using engine_detail::Resolved;
 using engine_detail::resolve_locked;
 using engine_detail::resolve_region_locked;
 using engine_detail::select_read_region_locked;
+using engine_detail::UndoLog;
 
 namespace {
 
@@ -73,12 +74,12 @@ Result<ReadDecision> compute_read_locked(CoherenceEngine::Impl& state, const Rea
     decision.rationale =
         "the object has no authoritative version yet, so no replica can be certified as current; "
         "an authoritative version must be published first";
-    decision.region = select_read_region_locked(state, *resolved.object, request.region);
+    decision.region = select_read_region_locked(state, *resolved.object, request.region, request.context);
     decision.region_state = CoherenceState::Unknown;
     state.record_decision(DecisionKind::ReadAcquire, context, decision.reason, decision.rationale);
     return Result<ReadDecision>::success(decision);
   }
-  decision.region = select_read_region_locked(state, *resolved.object, request.region);
+  decision.region = select_read_region_locked(state, *resolved.object, request.region, request.context);
   if (!decision.region.defined()) {
     decision.outcome = ReadOutcome::ReadBlocked;
     decision.reason = StatusCode::UnknownRegion;
@@ -128,6 +129,8 @@ Result<ReadDecision> compute_read_locked(CoherenceEngine::Impl& state, const Rea
     }
   }();
 
+  const bool contents_readable =
+      engine_detail::may_read_contents(*resolved.object, *region, request.context);
   const bool current_by_state = is_current_state(region->state);
   const bool current_by_version = !decision.authoritative_version.defined() ||
                                   region->version == decision.authoritative_version;
@@ -153,8 +156,8 @@ Result<ReadDecision> compute_read_locked(CoherenceEngine::Impl& state, const Rea
                             decision.rationale);
       return Result<ReadDecision>::success(decision);
     }
-    if (region->version.defined() && region->version >= snapshot &&
-        (current_by_state || region->state == CoherenceState::Stale)) {
+    if (engine_detail::holds_established_contents(*region) && region->version >= snapshot &&
+        region->version <= resolved.object->authoritative_version) {
       decision.outcome = ReadOutcome::ReadCurrent;
       decision.authoritative_version = snapshot;
       decision.reason = StatusCode::Ok;
@@ -201,7 +204,7 @@ Result<ReadDecision> compute_read_locked(CoherenceEngine::Impl& state, const Rea
     return Result<ReadDecision>::success(decision);
   }
 
-  if (stale_permitted && is_readable_state(region->state)) {
+  if (stale_permitted && contents_readable) {
     decision.outcome = ReadOutcome::ReadStaleAllowed;
     decision.stale_allowed = true;
     decision.reason = StatusCode::ReadNotCurrent;
@@ -252,7 +255,6 @@ Result<ReadDecision> compute_read_locked(CoherenceEngine::Impl& state, const Rea
       const auto it = state.regions.find(id);
       if (it == state.regions.end()) continue;
       if (it->second.state == CoherenceState::Current) {
-        resolved.object->preferred_current_replica = id;
         recoverable_source = true;
         break;
       }
@@ -300,6 +302,7 @@ Result<ReadDecision> CoherenceEngine::explain_read(const ReadRequest& request) c
 // ---------------------------------------------------------------------------
 Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  engine_detail::forget_settled_records_locked(*impl_);
   Resolved resolved;
   Status authority = resolve_locked(*impl_, request.context, resolved);
   const DecisionContext context = impl_->make_context(
@@ -373,6 +376,12 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
       impl_->record_decision(DecisionKind::WriteAcquire, context, grant.reason, grant.rationale);
       return Result<WriteGrant>::success(grant);
     }
+    if (!writer_region->declared_writable) {
+      grant.reason = StatusCode::NotWriteAuthorized;
+      grant.rationale = "the region was declared read-only when it was registered";
+      impl_->record_decision(DecisionKind::WriteAcquire, context, grant.reason, grant.rationale);
+      return Result<WriteGrant>::success(grant);
+    }
     grant.writer_region = writer_region->id;
     grant.writer_region_generation = writer_region->generation;
   }
@@ -398,13 +407,8 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
       return Result<WriteGrant>::success(grant);
     }
     if (!impl_->has_outstanding_invalidations_locked(object.id)) {
+      // Write authority is dynamic and not part of the durable record.
       object.authority = AuthorityMode::ExclusiveWriter;
-      JournalEntry entry;
-      entry.kind = JournalEntryKind::UpsertObject;
-      entry.object = object;
-      scrub_object_for_persistence(entry.object);
-      Status written = impl_->append_locked(entry);
-      if (!written.ok()) return Result<WriteGrant>::failure(written);
       grant.granted = true;
       grant.may_mutate_now = true;
       grant.reason = StatusCode::Ok;
@@ -448,6 +452,15 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
     return Result<WriteGrant>::success(grant);
   }
 
+  if (writer_region != nullptr && writer_region->invalidation_pending) {
+    // Granting now would let the writer modify contents it still has to give
+    // up, and the acknowledgement would then discard the modification.
+    grant.reason = StatusCode::InvalidationOutstanding;
+    grant.rationale =
+        "an invalidation of the writer's own replica is outstanding; acknowledge it first";
+    impl_->record_decision(DecisionKind::WriteAcquire, context, grant.reason, grant.rationale);
+    return Result<WriteGrant>::success(grant);
+  }
   std::vector<InvalidationRecord> required;
   for (const RegionId id : object.replicas) {
     const auto it = impl_->regions.find(id);
@@ -470,17 +483,37 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
     return Result<WriteGrant>::success(grant);
   }
 
+  if (required.size() + object.outstanding_invalidations.size() >
+      impl_->config.max_outstanding_invalidations) {
+    grant.reason = StatusCode::CapacityExceeded;
+    grant.rationale = "the transfer needs more outstanding invalidations than the configured bound";
+    impl_->record_decision(DecisionKind::WriteAcquire, context, grant.reason, grant.rationale);
+    return Result<WriteGrant>::success(grant);
+  }
+
   impl_->tick();
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, object.id);
+  // Invalidations that were issued before this transfer are part of what it has
+  // to wait for.
+  const bool outstanding_before = impl_->has_outstanding_invalidations_locked(object.id);
+  for (const InvalidationId id : object.outstanding_invalidations) {
+    const auto it = impl_->invalidations.find(id);
+    if (it != impl_->invalidations.end() && it->second.state == InvalidationState::Requested) {
+      grant.required_invalidations.push_back(it->second);
+    }
+  }
+  const bool settled = required.empty() && !outstanding_before;
   const OwnershipGeneration next_ownership = object.ownership_generation.next();
   object.ownership_generation = next_ownership;
   object.writer = request.context.participant;
   object.writer_boot = resolved.participant->boot;
   object.authority =
-      required.empty() ? AuthorityMode::ExclusiveWriter : AuthorityMode::TransferPending;
+      settled ? AuthorityMode::ExclusiveWriter : AuthorityMode::TransferPending;
   object.updated_sequence = impl_->sequence;
   grant.context.ownership_generation = next_ownership;
   grant.granted = true;
-  grant.may_mutate_now = required.empty();
+  grant.may_mutate_now = settled;
   grant.base_version = object.authoritative_version;
 
   std::vector<JournalEntry> entries;
@@ -509,12 +542,13 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
   }
   std::sort(object.outstanding_invalidations.begin(), object.outstanding_invalidations.end());
 
-  if (required.empty()) {
+  if (settled) {
     grant.reason = StatusCode::Ok;
     grant.rationale = "exclusive write authority granted; no incompatible replicas were present";
   } else {
     grant.reason = StatusCode::InvalidationOutstanding;
-    grant.rationale = "write authority reserved pending " + std::to_string(required.size()) +
+    grant.rationale = "write authority reserved pending " +
+                      std::to_string(grant.required_invalidations.size()) +
                       " mandatory invalidation acknowledgement(s)";
   }
 
@@ -526,11 +560,7 @@ Result<WriteGrant> CoherenceEngine::acquire_write(const WriteRequest& request) {
   if (!written.ok()) {
     // Roll the reservation back so in-memory state never claims authority that
     // the durable record does not contain.
-    object.ownership_generation = OwnershipGeneration::from_value(next_ownership.value() - 1);
-    object.authority = AuthorityMode::None;
-    object.writer = ParticipantId::nil();
-    object.writer_boot = ParticipantBootId::nil();
-    object.outstanding_invalidations.clear();
+    undo.run();
     grant.granted = false;
     grant.reason = written.code();
     grant.rationale = written.to_string();

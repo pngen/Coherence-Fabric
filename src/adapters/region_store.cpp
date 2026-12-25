@@ -191,11 +191,18 @@ Result<RegionId> RegionStore::add_host_region(std::string name, std::uint64_t le
 }
 
 Result<RegionId> RegionStore::add_shared_region(std::string name, const std::string& segment_name,
-                                                std::uint64_t length, bool create) {
+                                                std::uint64_t length, bool create,
+                                                RegionId requested) {
+  if (requested.defined() && regions_.count(requested) != 0) {
+    return Result<RegionId>::failure(Status(
+        StatusCode::DuplicateIdentity, "the requested region identity is already present locally",
+        requested.to_string()));
+  }
   auto segment = SharedSegment::open(segment_name, length, create);
   if (!segment.has_value()) return Result<RegionId>::failure(segment.status());
   StoredRegion region;
-  region.id = RegionId::from_value(next_id_++);
+  region.id = requested.defined() ? requested : RegionId::from_value(next_id_++);
+  if (requested.defined() && requested.value() >= next_id_) next_id_ = requested.value() + 1;
   region.name = std::move(name);
   region.memory_domain = MemoryDomain::HostShared;
   region.evidence_class = EvidenceClass::Real;
@@ -209,8 +216,9 @@ Result<RegionId> RegionStore::add_shared_region(std::string name, const std::str
 }
 
 Result<RegionId> RegionStore::add_synthetic_cxl_region(std::string name, std::uint64_t length,
-                                                       std::uint64_t seed) {
-  auto created = add_host_region(std::move(name), length, MemoryDomain::CxlClass, seed);
+                                                       std::uint64_t seed, RegionId requested) {
+  auto created =
+      add_host_region(std::move(name), length, MemoryDomain::CxlClass, seed, requested);
   if (!created.has_value()) return created;
   StoredRegion& region = regions_.at(created.value());
   // No physical CXL hardware is present, so the runtime must not claim real

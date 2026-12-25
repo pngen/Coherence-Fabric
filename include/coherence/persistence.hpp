@@ -174,6 +174,8 @@ class COHERENCE_API FileDurableStore final : public DurableStore {
 
   Result<LoadReport> open(DurableImage& image) override;
   Status append(const JournalEntry& entry) override;
+  /// Writes the whole group at once. A group that fails leaves nothing behind.
+  Status append_batch(const std::vector<JournalEntry>& entries) override;
   Status compact(const DurableImage& image) override;
   Status flush() override;
   Status close() override;
@@ -190,10 +192,17 @@ class COHERENCE_API FileDurableStore final : public DurableStore {
   }
 
  private:
+  /// Make the journal ready for the next record: open, and cut back to the last
+  /// complete one if a damaged or refused record follows it.
+  Status prepare_journal();
+  Status write_group(const std::vector<JournalEntry>& entries, bool barrier);
+
   std::filesystem::path directory_;
   StoreLimits limits_;
   std::unique_ptr<FileHandle> journal_;
   std::uint64_t bytes_since_compaction_ = 0;
+  /// End of the last complete record. Whatever follows is not part of the log.
+  std::uint64_t valid_bytes_ = 0;
   std::uint64_t next_sequence_ = 1;
   bool opened_ = false;
 };
@@ -208,6 +217,8 @@ class COHERENCE_API MemoryDurableStore final : public DurableStore {
 
   Result<LoadReport> open(DurableImage& image) override;
   Status append(const JournalEntry& entry) override;
+  /// Writes the whole group at once. A group that fails leaves nothing behind.
+  Status append_batch(const std::vector<JournalEntry>& entries) override;
   Status compact(const DurableImage& image) override;
   Status close() override;
   [[nodiscard]] std::uint64_t journal_bytes() const override;

@@ -5,13 +5,9 @@
 #define COHERENCE_EXPORT_HPP
 
 #if defined(_WIN32) || defined(__CYGWIN__)
-#  if defined(COHERENCE_FABRIC_BUILD_SHARED)
-#    define COHERENCE_API __declspec(dllexport)
-#  elif defined(COHERENCE_FABRIC_USE_SHARED)
-#    define COHERENCE_API __declspec(dllimport)
-#  else
-#    define COHERENCE_API
-#  endif
+// The build exports every symbol of a DLL. Exporting whole classes instead would
+// also have to export the standard library members they hold.
+#  define COHERENCE_API
 #  define COHERENCE_LOCAL
 #else
 #  if defined(COHERENCE_FABRIC_BUILD_SHARED) && (defined(__GNUC__) || defined(__clang__))

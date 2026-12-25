@@ -22,9 +22,16 @@ static int report_failure(const coherence::Exchange& exchange) {
 /// Send a request and decode the structured response payload with the library
 /// codec, rendering it with the library renderer. The CLI never re-implements
 /// the wire format.
+/// A decision the coordinator answered with a refusal ends with exit code 3, as
+/// it does in embedded mode.
+template <typename Record>
+bool always_accepted(const Record&) {
+  return true;
+}
 template <typename Record, typename Decode, typename Render>
 int exchange_record(Remote& state, coherence::MessageType type, coherence::ByteSpan body,
-                    Decode decode, Render render) {
+                    Decode decode, Render render,
+                    bool (*accepted)(const Record&) = &always_accepted<Record>) {
   auto exchange = state.client.request(type, body);
   if (!exchange.has_value()) {
     emit_failure(exchange.status());
@@ -38,7 +45,7 @@ int exchange_record(Remote& state, coherence::MessageType type, coherence::ByteS
     return 1;
   }
   emit_block(render(record));
-  return 0;
+  return accepted(record) ? 0 : 3;
 }
 
 /// Send a request and print the textual response payload verbatim.
@@ -51,7 +58,7 @@ static int exchange_text(Remote& state, coherence::MessageType type, coherence::
   if (exchange.value().envelope.code != StatusCode::Ok) return report_failure(exchange.value());
   coherence::ByteReader reader(exchange.value().payload);
   std::string text;
-  if (!reader.text(text, 1u << 22)) {
+  if (!reader.text(text, 1u << 28)) {
     emit("error code=protocol_violation message=text payload could not be decoded");
     return 1;
   }
@@ -112,7 +119,10 @@ int run_remote(Remote& state, const Args& args) {
     if (exchange.value().envelope.code != StatusCode::Ok) return report_failure(exchange.value());
     coherence::ByteReader reader(exchange.value().payload);
     std::string text;
-    if (!reader.text(text, 1u << 22)) return 1;
+    if (!reader.text(text, 1u << 28)) {
+      emit("error code=protocol_violation message=text payload could not be decoded");
+      return 1;
+    }
     emit_block(text);
     return text.find("result=clean") != std::string::npos ? 0 : 4;
   }
@@ -139,7 +149,11 @@ int run_remote(Remote& state, const Args& args) {
                                                    render_domain_record);
   }
   if (group == "domain" && verb == "show") {
-    return exchange_text(state, coherence::MessageType::Snapshot, {});
+    coherence::ByteWriter body;
+    body.u64(0);
+    body.u64(0);
+    for (int option = 0; option < 4; ++option) body.boolean(false);
+    return exchange_text(state, coherence::MessageType::Snapshot, body.span());
   }
   if (group == "object" && verb == "create") {
     coherence::ByteWriter body;
@@ -187,9 +201,7 @@ int run_remote(Remote& state, const Args& args) {
       registration.memory_domain = coherence::MemoryDomain::Remote;
     }
     if (args.has("evidence")) {
-      const auto parsed = coherence::parse_evidence_class(args.get("evidence"));
-      registration.evidence_class =
-          parsed.has_value() ? parsed.value() : coherence::EvidenceClass::Unsupported;
+      registration.evidence_class = policy_value(args, "evidence", coherence::parse_evidence_class);
     } else {
       // The CLI does not hold these bytes; it records a declaration only and
       // must not claim real evidence for memory it cannot read.
@@ -230,7 +242,14 @@ int run_remote(Remote& state, const Args& args) {
     coherence::encode_read_request(body, request);
     return exchange_record<coherence::ReadDecision>(state, coherence::MessageType::AcquireRead,
                                                     body.span(), coherence::decode_read_decision,
-                                                    coherence::render_read_decision);
+                                                    coherence::render_read_decision,
+                                                    [](const coherence::ReadDecision& decision) {
+                                                      return decision.outcome ==
+                                                                 coherence::ReadOutcome::ReadCurrent ||
+                                                             decision.outcome ==
+                                                                 coherence::ReadOutcome::
+                                                                     ReadStaleAllowed;
+                                                    });
   }
   if (group == "acquire" && verb == "write") {
     coherence::WriteRequest request;
@@ -246,7 +265,10 @@ int run_remote(Remote& state, const Args& args) {
     coherence::encode_write_request(body, request);
     return exchange_record<coherence::WriteGrant>(state, coherence::MessageType::AcquireWrite,
                                                   body.span(), coherence::decode_write_grant,
-                                                  coherence::render_write_grant);
+                                                  coherence::render_write_grant,
+                                                  [](const coherence::WriteGrant& grant) {
+                                                    return grant.granted;
+                                                  });
   }
   if (group == "publish") {
     coherence::PublishRequest request;
@@ -269,7 +291,9 @@ int run_remote(Remote& state, const Args& args) {
     coherence::encode_publish_request(body, request);
     return exchange_record<coherence::PublicationReceipt>(
         state, coherence::MessageType::Publish, body.span(), coherence::decode_publication,
-        coherence::render_publication);
+        coherence::render_publication, [](const coherence::PublicationReceipt& receipt) {
+          return receipt.state == coherence::PublicationState::Committed;
+        });
   }
   if (group == "invalidate") {
     coherence::InvalidationRequest request;
@@ -334,7 +358,11 @@ int run_remote(Remote& state, const Args& args) {
     coherence::encode_sync_complete(body, request);
     return exchange_record<coherence::SyncOutcome>(state, coherence::MessageType::SyncComplete,
                                                    body.span(), coherence::decode_sync_outcome,
-                                                   coherence::render_sync_outcome);
+                                                   coherence::render_sync_outcome,
+                                                   [](const coherence::SyncOutcome& outcome) {
+                                                     return outcome.state ==
+                                                            coherence::SyncState::Completed;
+                                                   });
   }
   if (group == "revalidate") {
     coherence::RevalidateRequest request;

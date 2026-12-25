@@ -86,18 +86,56 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
   report.new_epoch = impl_->epoch;
   impl_->durable = image;
   impl_->durable.epoch = impl_->epoch;
-
-  impl_->domains.clear();
-  impl_->participants.clear();
-  impl_->objects.clear();
-  impl_->regions.clear();
-  impl_->invalidations.clear();
-  impl_->syncs.clear();
-  impl_->policies.clear();
-  impl_->domain_index.clear();
-  impl_->participant_index.clear();
-  impl_->object_index.clear();
-  impl_->region_index.clear();
+  const auto forget_state = [this]() {
+    impl_->domains.clear();
+    impl_->participants.clear();
+    impl_->objects.clear();
+    impl_->regions.clear();
+    impl_->invalidations.clear();
+    impl_->syncs.clear();
+    impl_->policies.clear();
+    impl_->domain_index.clear();
+    impl_->participant_index.clear();
+    impl_->object_index.clear();
+    impl_->region_index.clear();
+  };
+  forget_state();
+  // Sequences, publications and evidence continue behind everything recorded:
+  // an identity that was used once never names something else after a restart.
+  std::uint64_t last_sequence = impl_->sequence.value();
+  const auto seen = [&last_sequence](OperationSequence used) {
+    last_sequence = std::max(last_sequence, used.value());
+  };
+  for (const auto& [id, record] : image.objects) {
+    (void)id;
+    seen(record.updated_sequence);
+    seen(record.committed_sequence);
+    raise_counter(impl_->next_publication_id, record.publication);
+    for (const CompletedPublicationRequest& completed : record.completed_requests) {
+      raise_counter(impl_->next_publication_id, completed.publication);
+    }
+  }
+  for (const auto& [id, record] : image.regions) {
+    (void)id;
+    seen(record.updated_sequence);
+    raise_counter(impl_->next_evidence_id, record.evidence);
+  }
+  for (const auto& [id, record] : image.invalidations) {
+    (void)id;
+    seen(record.issued_sequence);
+    seen(record.settled_sequence);
+  }
+  for (const auto& [id, record] : image.syncs) {
+    (void)id;
+    seen(record.issued_sequence);
+    seen(record.settled_sequence);
+  }
+  for (const auto& [id, record] : image.pending_publications) {
+    seen(record.sequence);
+    raise_counter(impl_->next_publication_id, id);
+  }
+  impl_->sequence = OperationSequence::from_value(last_sequence);
+  impl_->tick();
 
   // A durable record whose map key disagrees with the identity embedded in its
   // body is corrupt. It is ignored rather than trusted, and the discrepancy is
@@ -151,12 +189,6 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
     impl_->policies.emplace(record.id, record);
     raise_counter(impl_->next_policy_id, record.id);
   }
-  if (identity_mismatches != 0) {
-    report.notes.push_back(std::to_string(identity_mismatches) +
-                           " durable record(s) were ignored because their record key disagrees "
-                           "with the identity embedded in the record body");
-  }
-
   for (const auto& [id, record] : image.invalidations) {
     if (id != record.id) {
       ++identity_mismatches;
@@ -215,9 +247,25 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
         std::to_string(previous) + " to " + impl_->epoch.to_string();
     ++report.authority_revoked;
 
-    const auto pending_it = image.pending_publications.find(object.pending_publication);
-    const bool has_durable_pending =
-        object.pending_publication.defined() && pending_it != image.pending_publications.end();
+    // The durable pending record is found by the object it names. The object
+    // record itself is not written before the commit, so it cannot refer to it.
+    // A record that no longer continues the authoritative version belongs to a
+    // publication that committed, and one from before the last change of
+    // ownership to a publication that was aborted.
+    auto pending_it = image.pending_publications.end();
+    if (object.lifecycle != ObjectLifecycle::Retired) {
+      for (auto it = image.pending_publications.begin(); it != image.pending_publications.end();
+           ++it) {
+        const PendingPublication& candidate = it->second;
+        if (candidate.object == object.id && it->first == candidate.id &&
+            candidate.prior_version == object.authoritative_version &&
+            candidate.version > object.authoritative_version &&
+            candidate.ownership_generation == object.ownership_generation) {
+          pending_it = it;
+        }
+      }
+    }
+    const bool has_durable_pending = pending_it != image.pending_publications.end();
     const CoherencePolicy* policy =
         impl_->policies.count(object.policy) != 0 ? &impl_->policies.at(object.policy) : nullptr;
 
@@ -244,6 +292,11 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
         if (pending.request.defined()) {
           object.completed_requests.push_back(CompletedPublicationRequest{
               pending.request, pending.version, pending.id, impl_->sequence});
+          const std::uint64_t retained =
+              std::max<std::uint64_t>(impl_->config.max_retained_requests_per_object, 1);
+          while (object.completed_requests.size() > retained) {
+            object.completed_requests.erase(object.completed_requests.begin());
+          }
         }
         object.recovery_note +=
             "; the durable pending publication was completed under its original publication and "
@@ -251,6 +304,9 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
         ++report.publications_completed;
       } else {
         object.publication_state = PublicationState::RecoveryRequired;
+        object.pending_publication = pending.id;
+        object.pending_version = pending.version;
+        object.pending_content = pending.content;
         object.lifecycle = ObjectLifecycle::RecoveryRequired;
         object.recovery_note +=
             "; a durable pending publication exists whose completion the active recovery policy "
@@ -267,7 +323,14 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
           "to have committed";
     }
 
-    if (object.has_unpublished_dirty) {
+    // The flag itself is dynamic and never written; the condition is what tells
+    // that a modification was still unpublished.
+    if (object.dirty_condition == DirtyCondition::DirtyUnpublished &&
+        object.lifecycle == ObjectLifecycle::Retired) {
+      object.has_unpublished_dirty = false;
+      object.dirty_condition = DirtyCondition::DirtyLost;
+    } else if (object.has_unpublished_dirty ||
+               object.dirty_condition == DirtyCondition::DirtyUnpublished) {
       object.has_unpublished_dirty = false;
       const DirtyLossPolicy dirty_policy =
           policy != nullptr ? policy->dirty_loss_policy : DirtyLossPolicy::ReportUnknown;
@@ -323,6 +386,16 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
       }
       region.state = CoherenceState::RevalidationRequired;
     }
+    if (region.dirty == DirtyCondition::DirtyUnpublished) {
+      // Whatever became of the modification, these bytes are the contents of no
+      // version that is known here. A new observation has to establish them.
+      const auto object_it = impl_->objects.find(region.object);
+      region.dirty = object_it != impl_->objects.end() &&
+                             object_it->second.dirty_condition == DirtyCondition::DirtyPublished
+                         ? DirtyCondition::DirtyPublished
+                         : DirtyCondition::DirtyLost;
+      region.version = VersionId::nil();
+    }
     region.invalidation_pending = false;
     region.pending_invalidation = InvalidationId::nil();
     region.pending_invalidation_target = RegionGeneration::nil();
@@ -345,57 +418,29 @@ Result<RecoveryReport> CoherenceEngine::attach_store(std::shared_ptr<DurableStor
     }
     ++report.regions_restored;
   }
-
+  if (identity_mismatches != 0) {
+    report.notes.push_back(std::to_string(identity_mismatches) +
+                           " durable record(s) were ignored because their record key disagrees "
+                           "with the identity embedded in the record body");
+  }
   raise_counter(impl_->next_journal_sequence, OperationSequence::from_value(image.sequence));
   impl_->retotal_participant_regions_locked();
 
-  // Persist the recovery outcome so the durable image matches the live state.
-  std::vector<JournalEntry> entries;
-  {
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::SetEpoch;
-    entry.epoch = impl_->epoch;
-    entries.push_back(std::move(entry));
+  // Persist the recovery outcome so the durable image matches the live state. A
+  // new epoch that is not on disk would be handed out again by the next restart,
+  // so nothing is served under it.
+  if (impl_->config.enable_durability) {
+    Status written = impl_->catch_up_locked();
+    if (!written.ok()) {
+      forget_state();
+      (void)impl_->store->close();
+      impl_->store.reset();
+      impl_->store_healthy = true;
+      return Result<RecoveryReport>::failure(
+          Status(written.code(), "recovery state could not be written back durably",
+                 written.to_string()));
+    }
   }
-  for (const auto& [id, record] : impl_->participants) {
-    (void)id;
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::UpsertParticipant;
-    entry.participant = record;
-    scrub_participant_for_persistence(entry.participant);
-    entries.push_back(std::move(entry));
-  }
-  for (const auto& [id, record] : impl_->objects) {
-    (void)id;
-    engine_detail::push_object_entry(entries, record);
-  }
-  for (const auto& [id, record] : impl_->regions) {
-    (void)id;
-    engine_detail::push_region_entry(entries, record);
-  }
-  for (const auto& [id, record] : impl_->invalidations) {
-    (void)id;
-    engine_detail::push_invalidation_entry(entries, record);
-  }
-  for (const auto& [id, record] : impl_->syncs) {
-    (void)id;
-    engine_detail::push_sync_entry(entries, record);
-  }
-  for (const auto& [id, record] : image.pending_publications) {
-    (void)id;
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::ClearPendingPublication;
-    entry.remove_object = record.object;
-    entries.push_back(std::move(entry));
-  }
-  Status written = impl_->append_many_locked(entries);
-  if (!written.ok()) {
-    report.notes.push_back("recovery state could not be written back durably: " +
-                           written.to_string());
-    impl_->store_healthy = false;
-  }
-  impl_->compact_locked();
-
   impl_->recovery_performed = true;
   impl_->tick();
   impl_->recovery_report = report;
@@ -705,10 +750,8 @@ AuditReport CoherenceEngine::audit() const {
       f.detail = "a write transfer is pending with no outstanding invalidation";
       add(f);
     }
-    std::size_t live_reads = 0;
     for (const ReadGrant& grant : object.reads) {
       if (grant.released) continue;
-      ++live_reads;
       const auto region = impl_->regions.find(grant.region);
       if (region == impl_->regions.end()) {
         f.code = StatusCode::UnknownRegion;
@@ -979,7 +1022,7 @@ std::string RecoveryReport::render() const {
   out.append(" new_epoch=");
   out.append(new_epoch.to_string());
   out.push_back('\n');
-  out.append("  domains_restored=");
+  out.append("  objects_restored=");
   out.append(std::to_string(objects_restored));
   out.append(" participants_restored=");
   out.append(std::to_string(participants_restored));

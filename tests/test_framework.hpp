@@ -31,7 +31,7 @@ struct CaseFailure {
 
 class Context {
  public:
-  Context(std::string name, const char* source) : name_(std::move(name)), source_(source) {}
+  explicit Context(std::string name) : name_(std::move(name)) {}
 
   void phase(const char* phase_name) {
     std::printf("PHASE %s %s\n", name_.c_str(), phase_name);
@@ -81,7 +81,6 @@ class Context {
 
  private:
   std::string name_;
-  const char* source_;
   int checks_ = 0;
   int failures_ = 0;
 };
@@ -145,7 +144,7 @@ inline int run_suite(int argc, char** argv) {
     ++matched;
     std::printf("BEGIN %s\n", entry.name.c_str());
     std::fflush(stdout);
-    Context context(entry.name, "");
+    Context context(entry.name);
     bool threw = false;
     try {
       entry.body(context);

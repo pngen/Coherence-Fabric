@@ -200,6 +200,42 @@ bool decode_image_payload(ByteReader& r, DurableImage& image, const DecodeLimits
   return true;
 }
 
+/// Encode an entry and prove that it can be read back. A record the decoder
+/// refuses would end the replay there and take every later record with it.
+Status append_frame(const JournalEntry& entry, const StoreLimits& limits,
+                    std::vector<std::byte>& out) {
+  const std::vector<std::byte> frame = encode_journal_entry(entry);
+  if (frame.empty()) {
+    return Status(StatusCode::InvalidArgument, "journal entry could not be encoded",
+                  std::string(to_token(entry.kind)));
+  }
+  JournalEntry read_back;
+  Status readable = decode_journal_entry(ByteSpan(frame), limits, read_back);
+  if (!readable.ok()) {
+    return Status(StatusCode::InvalidArgument, "journal entry could not be read back",
+                  std::string(to_token(entry.kind)) + ": " + readable.to_string());
+  }
+  out.insert(out.end(), frame.begin(), frame.end());
+  return Status::success();
+}
+
+/// A snapshot replaces everything before it, so one that could not be loaded
+/// again must never be written.
+Status check_loadable(const DurableImage& image, std::uint64_t snapshot_bytes,
+                      const StoreLimits& limits) {
+  const std::uint64_t most = default_decode_limits().max_collection;
+  if (snapshot_bytes > limits.max_snapshot_bytes || image.record_count() > limits.max_records ||
+      image.domains.size() > most || image.participants.size() > most ||
+      image.policies.size() > most || image.objects.size() > most || image.regions.size() > most ||
+      image.invalidations.size() > most || image.syncs.size() > most ||
+      image.pending_publications.size() > most) {
+    return Status(StatusCode::OversizedInput, "the snapshot would exceed the configured bounds",
+                  "bytes=" + std::to_string(snapshot_bytes) +
+                      " records=" + std::to_string(image.record_count()));
+  }
+  return Status::success();
+}
+
 } // namespace
 
 std::string_view to_token(JournalEntryKind value) noexcept {
@@ -608,14 +644,14 @@ Result<LoadReport> FileDurableStore::open(DurableImage& image) {
   if (!created.ok()) return Result<LoadReport>::failure(created);
 
   image = DurableImage{};
-
-  if (path_exists(snapshot_path())) {
-    const auto size = query_file_size(snapshot_path());
-    report.snapshot_bytes = size.value_or(0);
-    auto bytes = read_entire_file(snapshot_path(), limits_.max_snapshot_bytes);
-    if (!bytes.has_value()) {
-      return Result<LoadReport>::failure(bytes.status());
-    }
+  auto bytes = read_entire_file(snapshot_path(), limits_.max_snapshot_bytes);
+  // Only a file that does not exist means that there is none. One that cannot be
+  // read must not be mistaken for an empty store.
+  if (!bytes.has_value() && bytes.status().code() != StatusCode::UnknownRequest) {
+    return Result<LoadReport>::failure(bytes.status());
+  }
+  if (bytes.has_value()) {
+    report.snapshot_bytes = bytes.value().bytes.size();
     DurableImage loaded;
     Status decoded = decode_snapshot(ByteSpan(bytes.value().bytes), limits_, loaded);
     if (!decoded.ok()) {
@@ -633,10 +669,14 @@ Result<LoadReport> FileDurableStore::open(DurableImage& image) {
                std::to_string(report.journal_bytes)));
   }
 
-  if (path_exists(journal_path())) {
-    auto bytes = read_entire_file(journal_path(), limits_.max_journal_bytes);
-    if (!bytes.has_value()) return Result<LoadReport>::failure(bytes.status());
-    const ByteSpan data(bytes.value().bytes);
+  const std::uint64_t snapshot_sequence = report.snapshot_loaded ? image.sequence : 0;
+  valid_bytes_ = 0;
+  auto journal = read_entire_file(journal_path(), limits_.max_journal_bytes);
+  if (!journal.has_value() && journal.status().code() != StatusCode::UnknownRequest) {
+    return Result<LoadReport>::failure(journal.status());
+  }
+  if (journal.has_value()) {
+    const ByteSpan data(journal.value().bytes);
     std::size_t offset = 0;
     while (offset < data.size()) {
       if (data.size() - offset < kJournalHeaderSize) {
@@ -663,16 +703,23 @@ Result<LoadReport> FileDurableStore::open(DurableImage& image) {
         report.truncated_tail = true;
         break;
       }
+      if (entry.sequence != 0 && entry.sequence <= snapshot_sequence) {
+        // The snapshot already contains it: the process ended after the snapshot
+        // was replaced and before the journal was removed.
+        offset += static_cast<std::size_t>(frame_size);
+        continue;
+      }
       Status applied = apply_journal_entry(image, entry, limits_);
       if (!applied.ok()) {
         ++report.corrupt_records;
+        report.truncated_tail = true;
         break;
       }
       ++report.journal_records_replayed;
       offset += static_cast<std::size_t>(frame_size);
     }
+    valid_bytes_ = offset;
   }
-
   next_sequence_ = image.sequence + 1;
   auto handle = FileHandle::open_append(journal_path());
   if (!handle.has_value()) return Result<LoadReport>::failure(handle.status());
@@ -681,29 +728,71 @@ Result<LoadReport> FileDurableStore::open(DurableImage& image) {
   return Result<LoadReport>::success(report);
 }
 
-Status FileDurableStore::append(const JournalEntry& entry) {
-  if (!opened_ || journal_ == nullptr) {
+Status FileDurableStore::prepare_journal() {
+  if (journal_ != nullptr && journal_->valid() && journal_->size() == valid_bytes_) {
+    return Status::success();
+  }
+  if (journal_ != nullptr) {
+    (void)journal_->close();
+    journal_.reset();
+  }
+  if (query_file_size(journal_path()).value_or(0) > valid_bytes_) {
+    Status cut = truncate_file(journal_path(), valid_bytes_);
+    if (!cut.ok()) return cut;
+  }
+  auto reopened = FileHandle::open_append(journal_path());
+  if (!reopened.has_value()) return reopened.status();
+  if (reopened.value().size() != valid_bytes_) {
+    return Status(StatusCode::PersistenceFailure, "the journal is shorter than its records",
+                  "expected=" + std::to_string(valid_bytes_) +
+                      " actual=" + std::to_string(reopened.value().size()));
+  }
+  journal_ = std::make_unique<FileHandle>(std::move(reopened.value()));
+  return Status::success();
+}
+
+Status FileDurableStore::write_group(const std::vector<JournalEntry>& entries, bool barrier) {
+  if (!opened_) {
     return Status(StatusCode::PersistenceFailure, "durable store is not open");
   }
-  JournalEntry stamped = entry;
-  if (stamped.sequence == 0) {
-    stamped.sequence = next_sequence_++;
-  } else if (stamped.sequence >= next_sequence_) {
-    next_sequence_ = stamped.sequence + 1;
+  std::vector<std::byte> frames;
+  for (const JournalEntry& entry : entries) {
+    JournalEntry stamped = entry;
+    if (stamped.sequence == 0) {
+      stamped.sequence = next_sequence_++;
+    } else if (stamped.sequence >= next_sequence_) {
+      next_sequence_ = stamped.sequence + 1;
+    }
+    Status framed = append_frame(stamped, limits_, frames);
+    if (!framed.ok()) return framed;
   }
-  const std::vector<std::byte> frame = encode_journal_entry(stamped);
-  if (frame.empty()) {
-    return Status(StatusCode::InvalidArgument, "journal entry could not be encoded",
-                  std::string(to_token(entry.kind)));
+  if (frames.size() > limits_.max_journal_bytes - std::min(valid_bytes_, limits_.max_journal_bytes)) {
+    return Status(StatusCode::CapacityExceeded, "the journal would exceed its configured bound",
+                  "bytes=" + std::to_string(valid_bytes_ + frames.size()) +
+                      " bound=" + std::to_string(limits_.max_journal_bytes));
   }
-  Status wrote = journal_->write(ByteSpan(frame));
-  if (!wrote.ok()) return wrote;
-  if (limits_.barrier_per_append) {
-    Status flushed = journal_->flush();
-    if (!flushed.ok()) return flushed;
+  Status ready = prepare_journal();
+  if (!ready.ok()) return ready;
+  Status wrote = journal_->write(ByteSpan(frames));
+  if (wrote.ok() && barrier) wrote = journal_->flush();
+  if (!wrote.ok()) {
+    // What was written of a refused group must not become part of the log. If it
+    // cannot be cut off now, the next append does it before writing.
+    if (journal_->size() == valid_bytes_) journal_.reset();
+    (void)prepare_journal();
+    return wrote;
   }
-  bytes_since_compaction_ += frame.size();
+  valid_bytes_ += frames.size();
+  bytes_since_compaction_ += frames.size();
   return Status::success();
+}
+
+Status FileDurableStore::append(const JournalEntry& entry) {
+  return write_group({entry}, limits_.barrier_per_append);
+}
+
+Status FileDurableStore::append_batch(const std::vector<JournalEntry>& entries) {
+  return write_group(entries, true);
 }
 
 Status FileDurableStore::compact(const DurableImage& image) {
@@ -711,30 +800,32 @@ Status FileDurableStore::compact(const DurableImage& image) {
     return Status(StatusCode::PersistenceFailure, "durable store is not open");
   }
   const std::vector<std::byte> bytes = encode_snapshot(image);
+  Status loadable = check_loadable(image, bytes.size(), limits_);
+  if (!loadable.ok()) return loadable;
   // Close the journal before touching it so no handle outlives the replacement.
-  Status closed = journal_->close();
-  if (!closed.ok()) return closed;
-
+  if (journal_ != nullptr) {
+    Status closed = journal_->close();
+    journal_.reset();
+    if (!closed.ok()) return closed;
+  }
   Status replaced = atomic_replace_file(snapshot_path(), ByteSpan(bytes));
   if (!replaced.ok()) {
-    auto reopened = FileHandle::open_append(journal_path());
-    if (reopened.has_value()) {
-      journal_ = std::make_unique<FileHandle>(std::move(reopened.value()));
-    }
+    (void)prepare_journal();
     return replaced;
   }
-
+  // From here on the snapshot is the state. A journal that cannot be removed
+  // stays valid: its records are skipped on replay because the snapshot is newer.
+  next_sequence_ = std::max(next_sequence_, image.sequence + 1);
   Status rotated = rotate_file(journal_path(), journal_path().string() + ".compacted");
-  if (!rotated.ok()) return rotated;
-  Status removed = remove_file(journal_path().string() + ".compacted");
-  if (!removed.ok()) return removed;
-
-  auto reopened = FileHandle::open_append(journal_path());
-  if (!reopened.has_value()) return reopened.status();
-  journal_ = std::make_unique<FileHandle>(std::move(reopened.value()));
+  if (!rotated.ok()) {
+    (void)prepare_journal();
+    return rotated;
+  }
+  valid_bytes_ = 0;
   bytes_since_compaction_ = 0;
-  next_sequence_ = image.sequence + 1;
-  return Status::success();
+  Status removed = remove_file(journal_path().string() + ".compacted");
+  Status prepared = prepare_journal();
+  return prepared.ok() ? removed : prepared;
 }
 
 Status FileDurableStore::flush() {
@@ -754,7 +845,7 @@ Status FileDurableStore::close() {
 }
 
 std::uint64_t FileDurableStore::journal_bytes() const {
-  if (journal_ != nullptr) return journal_->size();
+  if (opened_) return valid_bytes_;
   return query_file_size(journal_path()).value_or(0);
 }
 
@@ -787,6 +878,7 @@ Result<LoadReport> MemoryDurableStore::open(DurableImage& image) {
     report.snapshot_bytes = snapshot_.size();
   }
   report.journal_bytes = journal_.size();
+  const std::uint64_t snapshot_sequence = report.snapshot_loaded ? image.sequence : 0;
   const ByteSpan data(journal_);
   std::size_t offset = 0;
   std::uint64_t replayed = 0;
@@ -816,14 +908,21 @@ Result<LoadReport> MemoryDurableStore::open(DurableImage& image) {
       report.truncated_tail = true;
       break;
     }
+    if (entry.sequence != 0 && entry.sequence <= snapshot_sequence) {
+      offset += static_cast<std::size_t>(frame_size);
+      continue;
+    }
     Status applied = apply_journal_entry(image, entry, limits_);
     if (!applied.ok()) {
       ++report.corrupt_records;
+      report.truncated_tail = true;
       break;
     }
     ++replayed;
     offset += static_cast<std::size_t>(frame_size);
   }
+  // Records written behind a damaged one could never be reached again.
+  journal_.resize(offset);
   report.journal_records_replayed = replayed;
   sequence_ = image.sequence;
   next_sequence_ = image.sequence + 1;
@@ -831,27 +930,36 @@ Result<LoadReport> MemoryDurableStore::open(DurableImage& image) {
   return Result<LoadReport>::success(report);
 }
 
-Status MemoryDurableStore::append(const JournalEntry& entry) {
+Status MemoryDurableStore::append(const JournalEntry& entry) { return append_batch({entry}); }
+
+Status MemoryDurableStore::append_batch(const std::vector<JournalEntry>& entries) {
   if (closed_ || !opened_) {
     return Status(StatusCode::PersistenceFailure, "durable store is not open");
   }
-  ++append_count_;
-  if (fail_append_at_ != 0 && append_count_ == fail_append_at_) {
-    return Status(StatusCode::PersistenceFailure, "injected append failure",
-                  std::to_string(append_count_));
+  std::vector<std::byte> frames;
+  std::uint64_t last_sequence = sequence_;
+  for (const JournalEntry& entry : entries) {
+    ++append_count_;
+    if (fail_append_at_ != 0 && append_count_ == fail_append_at_) {
+      return Status(StatusCode::PersistenceFailure, "injected append failure",
+                    std::to_string(append_count_));
+    }
+    JournalEntry stamped = entry;
+    if (stamped.sequence == 0) {
+      stamped.sequence = next_sequence_++;
+    } else if (stamped.sequence >= next_sequence_) {
+      next_sequence_ = stamped.sequence + 1;
+    }
+    Status framed = append_frame(stamped, limits_, frames);
+    if (!framed.ok()) return framed;
+    last_sequence = stamped.sequence;
   }
-  JournalEntry stamped = entry;
-  if (stamped.sequence == 0) {
-    stamped.sequence = next_sequence_++;
-  } else if (stamped.sequence >= next_sequence_) {
-    next_sequence_ = stamped.sequence + 1;
+  if (frames.size() >
+      limits_.max_journal_bytes - std::min<std::uint64_t>(journal_.size(), limits_.max_journal_bytes)) {
+    return Status(StatusCode::CapacityExceeded, "the journal would exceed its configured bound");
   }
-  const std::vector<std::byte> frame = encode_journal_entry(stamped);
-  if (frame.empty()) {
-    return Status(StatusCode::InvalidArgument, "journal entry could not be encoded");
-  }
-  journal_.insert(journal_.end(), frame.begin(), frame.end());
-  sequence_ = stamped.sequence;
+  journal_.insert(journal_.end(), frames.begin(), frames.end());
+  sequence_ = last_sequence;
   return Status::success();
 }
 
@@ -859,10 +967,13 @@ Status MemoryDurableStore::compact(const DurableImage& image) {
   if (closed_ || !opened_) {
     return Status(StatusCode::PersistenceFailure, "durable store is not open");
   }
-  snapshot_ = encode_snapshot(image);
+  std::vector<std::byte> bytes = encode_snapshot(image);
+  Status loadable = check_loadable(image, bytes.size(), limits_);
+  if (!loadable.ok()) return loadable;
+  snapshot_ = std::move(bytes);
   journal_.clear();
   sequence_ = image.sequence;
-  next_sequence_ = image.sequence + 1;
+  next_sequence_ = std::max(next_sequence_, image.sequence + 1);
   return Status::success();
 }
 

@@ -1,6 +1,7 @@
 // Coherence Fabric -- Apache License 2.0 -- Copyright 2026 Summon Software Labs.
 //
 // coherence_agent: a participant process holding real memory regions.
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,25 @@ void usage() {
       "  --print-boot              print the boot identity before connecting\n"
       "  --help                    print this help and exit\n",
       stdout);
+}
+
+/// A number is decimal digits and nothing else. A cut or misread value would act
+/// on something the caller never named.
+template <typename Number>
+bool parse_number(const std::string& text, Number& out) {
+  Number value{};
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+    return false;
+  }
+  out = value;
+  return true;
+}
+
+int invalid(const std::string& option, const std::string& value) {
+  std::fprintf(stderr, "coherence_agent: %s does not accept '%s'\n", option.c_str(),
+               value.c_str());
+  return 2;
 }
 
 bool next_value(int argc, char** argv, int& index, std::string& out) {
@@ -95,7 +115,8 @@ int main(int argc, char** argv) {
       continue;
     }
     if (arg == "--boot" && next_value(argc, argv, i, value)) {
-      if (value.size() != 32) {
+      if (value.size() != 32 || value.find_first_not_of("0123456789abcdefABCDEF") !=
+                                    std::string::npos) {
         std::fprintf(stderr, "coherence_agent: --boot expects 32 hexadecimal characters\n");
         return 2;
       }
@@ -118,7 +139,7 @@ int main(int argc, char** argv) {
       continue;
     }
     if (arg == "--object-length" && next_value(argc, argv, i, value)) {
-      options.object_length = std::strtoull(value.c_str(), nullptr, 10);
+      if (!parse_number(value, options.object_length)) return invalid(arg, value);
       continue;
     }
     if (arg == "--consistency" && next_value(argc, argv, i, value)) {
@@ -140,7 +161,7 @@ int main(int argc, char** argv) {
       continue;
     }
     if (arg == "--stale-bound" && next_value(argc, argv, i, value)) {
-      options.stale_read_bound = std::strtoull(value.c_str(), nullptr, 10);
+      if (!parse_number(value, options.stale_read_bound)) return invalid(arg, value);
       continue;
     }
     if (arg == "--region" && next_value(argc, argv, i, value)) {
@@ -156,9 +177,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "coherence_agent: unknown memory domain '%s'\n", parts[1].c_str());
         return 2;
       }
-      spec.offset = std::strtoull(parts[2].c_str(), nullptr, 10);
-      spec.length = std::strtoull(parts[3].c_str(), nullptr, 10);
-      if (parts.size() > 4) spec.seed = std::strtoull(parts[4].c_str(), nullptr, 10);
+      if (!parse_number(parts[2], spec.offset) || !parse_number(parts[3], spec.length) ||
+          (parts.size() > 4 && !parse_number(parts[4], spec.seed)) || parts.size() > 6) {
+        return invalid(arg, value);
+      }
       if (parts.size() > 5) {
         if (parts[5] == "shared") {
           spec.backing = coherence::adapters::RegionBacking::SharedMapping;
@@ -196,12 +218,13 @@ int main(int argc, char** argv) {
     }
     if (arg == "--stage" && next_value(argc, argv, i, value)) {
       const std::vector<std::string> parts = split(value, ':');
-      if (parts.size() < 2) {
+      if (parts.size() < 2 || parts.size() > 3 ||
+          !parse_number(parts[1], options.staging_length) ||
+          (parts.size() == 3 && parts[2] != "create")) {
         std::fprintf(stderr, "coherence_agent: --stage expects NAME:LENGTH[:create]\n");
         return 2;
       }
       options.staging_segment = parts[0];
-      options.staging_length = std::strtoull(parts[1].c_str(), nullptr, 10);
       if (parts.size() > 2 && parts[2] == "create") options.staging_create = true;
       continue;
     }

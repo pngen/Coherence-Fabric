@@ -520,6 +520,15 @@ CF_TEST(endpoint_parsing_rejects_malformed_input) {
   CF_EXPECT(!coherence::parse_endpoint("", 0).has_value());
 }
 
+CF_TEST(a_port_is_digits_and_nothing_else) {
+  CF_EXPECT(!coherence::parse_endpoint("host:80x", 0).has_value());
+  CF_EXPECT(!coherence::parse_endpoint("host: 80", 0).has_value());
+  CF_EXPECT(!coherence::parse_endpoint("host:+80", 0).has_value());
+  CF_EXPECT(!coherence::parse_endpoint("[::1]:80x", 0).has_value());
+  CF_EXPECT(!coherence::parse_endpoint("::1", 0).has_value());
+  CF_EXPECT(coherence::parse_endpoint("host:65535", 0).has_value());
+}
+
 CF_TEST(evidence_assessment_fails_closed) {
   context.phase("SETUP");
   coherence::EvidenceContext context_rules;

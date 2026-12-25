@@ -14,18 +14,19 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "coherence/adapters/region_store.hpp"
 #include "coherence/bytes.hpp"
 #include "coherence/client.hpp"
+#include "coherence/coordinator.hpp"
 #include "process_util.hpp"
 #include "test_framework.hpp"
 
 namespace {
 
 constexpr std::uint64_t kObjectLength = 8192;
-constexpr std::uint64_t kRegionLength = 4096;
 
 struct AgentHandle {
   std::unique_ptr<cfproc::Child> child;
@@ -463,6 +464,111 @@ CF_TEST(a_single_accepting_coordinator_serves_one_session) {
   context.mark("coordinator exit=" + std::to_string(code));
   CF_EXPECT_EQ_U(static_cast<std::uint64_t>(code), 0u);
   coordinator->close();
+}
+
+// ---------------------------------------------------------------------------
+// The programs refuse what they cannot read and say what was refused.
+// ---------------------------------------------------------------------------
+namespace {
+
+int run_program(const std::string& program, const std::vector<std::string>& args,
+                std::vector<std::string>* transcript = nullptr) {
+  return cfproc::run_to_completion(cfproc::executable_path(program), args, transcript);
+}
+
+/// A coordinator in this process, with a port the programs can reach.
+struct InProcess {
+  coherence::Coordinator coordinator{coherence::CoordinatorOptions{}};
+  std::thread acceptor;
+  std::string endpoint;
+
+  InProcess() {
+    (void)coordinator.start();
+    acceptor = std::thread([this] { (void)coordinator.run(); });
+    endpoint = "127.0.0.1:" + std::to_string(coordinator.port());
+  }
+  ~InProcess() {
+    (void)coordinator.stop();
+    acceptor.join();
+  }
+  InProcess(const InProcess&) = delete;
+  InProcess& operator=(const InProcess&) = delete;
+
+  int cli(std::vector<std::string> args, std::vector<std::string>* transcript = nullptr) const {
+    args.insert(args.begin(), {"--coordinator", endpoint});
+    return run_program("coherence_cli", args, transcript);
+  }
+};
+
+}  // namespace
+
+CF_TEST(the_programs_refuse_numbers_they_cannot_read) {
+  // With --help behind it, a value that is accepted ends the program with 0.
+  CF_EXPECT(run_program("coherence_coordinator", {"--port", "70000", "--help"}) == 2);
+  CF_EXPECT(run_program("coherence_coordinator", {"--max-sessions", "4x", "--help"}) == 2);
+  CF_EXPECT(run_program("coherence_agent", {"--object-length", "12x", "--help"}) == 2);
+  CF_EXPECT(run_program("coherence_agent", {"--region", "a:host_pageable:0:-1", "--help"}) == 2);
+  CF_EXPECT(run_program("coherence_agent", {"--boot", std::string(32, 'z'), "--help"}) == 2);
+  CF_EXPECT(run_program("coherence_cli", {"object", "create", "--length", "12x"}) == 2);
+}
+
+CF_TEST(the_cli_refuses_a_policy_it_does_not_know) {
+  CF_EXPECT(run_program("coherence_cli", {"object", "create", "--length", "64",
+                                               "--consistency", "stirct"}) == 2);
+  CF_EXPECT(run_program("coherence_cli", {"object", "create", "--length", "64",
+                                               "--durability", "durabel"}) == 2);
+}
+
+CF_TEST(naming_an_object_does_not_replace_the_participant_of_that_name) {
+  const InProcess fabric;
+  coherence::ClientOptions options;
+  options.port = fabric.coordinator.port();
+  options.participant_name = "worker";
+  options.boot = coherence::generate_participant_boot_id();
+  coherence::ControlClient worker;
+  CF_REQUIRE(worker.connect_and_handshake(options).ok());
+  CF_EXPECT(fabric.cli({"object", "create", "--domain",
+                             fabric.coordinator.domain().to_string(), "--name", "worker",
+                             "--length", "64"}) == 0);
+  CF_EXPECT(worker.ping(1).has_value());
+  const auto live = fabric.coordinator.engine().find_participant("worker").value();
+  CF_EXPECT(live.boot == options.boot);
+}
+
+CF_TEST(inspection_registers_no_participant) {
+  const InProcess fabric;
+  CF_EXPECT(fabric.cli({"object", "list"}) == 0);
+  CF_EXPECT(fabric.cli({"participant", "list"}) == 0);
+  CF_EXPECT(fabric.coordinator.engine().snapshot().value().participants.empty());
+}
+
+CF_TEST(a_remote_refusal_has_the_exit_code_of_a_local_one) {
+  InProcess fabric;
+  coherence::CoherenceEngine& engine = fabric.coordinator.engine();
+  const auto object = engine
+                          .register_object(fabric.coordinator.domain(), "object", 64,
+                                           coherence::strict_policy("p"))
+                          .value();
+  CF_EXPECT(fabric.cli({"acquire", "read", "--object", object.id.to_string()}) == 3);
+}
+
+CF_TEST(the_remote_domain_list_is_answered) {
+  const InProcess fabric;
+  std::vector<std::string> transcript;
+  CF_EXPECT(fabric.cli({"domain", "show"}, &transcript) == 0);
+  bool listed = false;
+  for (const std::string& line : transcript) {
+    listed = listed || line.find("name=default") != std::string::npos;
+  }
+  CF_EXPECT(listed);
+}
+
+CF_TEST(the_demonstration_succeeds) {
+  std::vector<std::string> transcript;
+  CF_EXPECT(run_program("coherence_cli", {"demo"}, &transcript) == 0);
+  for (const std::string& line : transcript) {
+    if (line.find("ok=false") != std::string::npos) context.mark(line);
+  }
 }
 
 CF_TEST_MAIN()

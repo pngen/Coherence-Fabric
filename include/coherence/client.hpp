@@ -61,6 +61,9 @@ class COHERENCE_API ControlClient {
   Status close();
 
  private:
+  Status handshake(const ClientOptions& options);
+  void drop_connection();
+
   Socket socket_;
   HelloResponse session_;
   ClientOptions options_;

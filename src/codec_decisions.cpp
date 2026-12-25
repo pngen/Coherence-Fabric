@@ -134,7 +134,7 @@ bool decode_write_grant(ByteReader& r, WriteGrant& out, const DecodeLimits& limi
   if (!r.strong_id(value.writer_region_generation)) return false;
   std::uint64_t count = 0;
   if (!r.u64(count)) return false;
-  if (count > limits.max_collection) return false;
+  if (count > limits.max_collection || count > r.remaining() / 8) return false;
   value.required_invalidations.resize(static_cast<std::size_t>(count));
   for (std::uint64_t i = 0; i < count; ++i) {
     if (!decode_invalidation(r, value.required_invalidations[static_cast<std::size_t>(i)], limits)) {

@@ -8,9 +8,17 @@
 
 #include "coherence/engine.hpp"
 #include "coherence/version.hpp"
+#include "engine_helpers.hpp"
 #include "engine_impl.hpp"
 
 namespace coherence {
+
+using engine_detail::push_invalidation_entry;
+using engine_detail::push_object_entry;
+using engine_detail::push_region_entry;
+using engine_detail::push_sync_entry;
+using engine_detail::UndoLog;
+
 
 // ---------------------------------------------------------------------------
 // Objects
@@ -151,6 +159,10 @@ Result<ObjectRecord> CoherenceEngine::set_policy(ObjectId id, ObjectGeneration g
         "request=" + expected_generation.to_string() +
             " current=" + object.policy_generation.to_string()));
   }
+  if (object.lifecycle == ObjectLifecycle::Retired) {
+    return Result<ObjectRecord>::failure(
+        Status(StatusCode::Retired, "the coherence object has been retired", object.name));
+  }
   if (object.publication_state == PublicationState::PendingDurable) {
     return Result<ObjectRecord>::failure(Status(
         StatusCode::InvalidState, "policy cannot change while a publication is pending durability"));
@@ -169,10 +181,11 @@ Result<ObjectRecord> CoherenceEngine::set_policy(ObjectId id, ObjectGeneration g
     stored.name = old != impl_->policies.end() ? old->second.name : std::string("policy");
   }
 
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, id);
   object.policy = stored.id;
   object.policy_generation = stored.generation;
   object.updated_sequence = impl_->sequence;
-
   JournalEntry policy_entry;
   policy_entry.kind = JournalEntryKind::UpsertPolicy;
   policy_entry.policy = stored;
@@ -180,10 +193,11 @@ Result<ObjectRecord> CoherenceEngine::set_policy(ObjectId id, ObjectGeneration g
   object_entry.kind = JournalEntryKind::UpsertObject;
   object_entry.object = object;
   scrub_object_for_persistence(object_entry.object);
-
   Status written = impl_->append_many_locked({policy_entry, object_entry});
-  if (!written.ok()) return Result<ObjectRecord>::failure(written);
-
+  if (!written.ok()) {
+    undo.run();
+    return Result<ObjectRecord>::failure(written);
+  }
   impl_->policies[stored.id] = stored;
   impl_->tick();
 
@@ -295,6 +309,27 @@ Result<RegionRecord> CoherenceEngine::register_region(const RegionRegistration& 
         std::string(to_token(registration.memory_domain))));
   }
 
+  if (registration.requested_id.value() == UINT64_MAX ||
+      registration.requested_replica.value() == UINT64_MAX) {
+    // The counters continue above a requested identity.
+    return Result<RegionRecord>::failure(Status(
+        StatusCode::InvalidArgument, "the requested identity leaves no room for later ones"));
+  }
+  if (registration.initial_version > object.authoritative_version &&
+      object.authoritative_version.defined()) {
+    return Result<RegionRecord>::failure(Status(
+        StatusCode::StalePublication, "the declared initial version was never published",
+        "declared=" + registration.initial_version.to_string() +
+            " authoritative=" + object.authoritative_version.to_string()));
+  }
+  if (registration.requested_replica.defined() &&
+      std::any_of(impl_->regions.begin(), impl_->regions.end(), [&registration](const auto& item) {
+        return item.second.replica == registration.requested_replica;
+      })) {
+    return Result<RegionRecord>::failure(Status(
+        StatusCode::DuplicateIdentity, "the requested replica identity is already in use",
+        registration.requested_replica.to_string()));
+  }
   if (registration.requested_id.defined() && impl_->regions.count(registration.requested_id) != 0) {
     return Result<RegionRecord>::failure(Status(
         StatusCode::DuplicateIdentity, "the requested region identity is already in use",
@@ -387,8 +422,11 @@ Result<RegionRecord> CoherenceEngine::register_region(const RegionRegistration& 
     scrub_object_for_persistence(object_entry.object);
     written = impl_->append_many_locked({object_entry, region_entry});
   }
-  if (!written.ok()) return Result<RegionRecord>::failure(written);
-
+  if (!written.ok()) {
+    object.replicas.erase(
+        std::lower_bound(object.replicas.begin(), object.replicas.end(), record.id));
+    return Result<RegionRecord>::failure(written);
+  }
   impl_->regions.emplace(record.id, record);
   impl_->region_index[name_key] = record.id;
   participant_it->second.region_count += 1;
@@ -409,6 +447,9 @@ Result<RegionRecord> CoherenceEngine::get_region(RegionId id) const {
 Status CoherenceEngine::retire_region(RegionId id, RegionGeneration generation,
                                       CoordinatorEpoch epoch) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->shutting_down) {
+    return Status(StatusCode::ShuttingDown, "the coherence engine is shutting down");
+  }
   if (epoch != impl_->epoch) {
     return Status(StatusCode::StaleEpoch, "region retirement carries a stale coordinator epoch",
                   "request=" + epoch.to_string() + " current=" + impl_->epoch.to_string());
@@ -433,55 +474,45 @@ Status CoherenceEngine::retire_region(RegionId id, RegionGeneration generation,
   }
   impl_->tick();
   // Retirement revokes live authority: a retired replica can never be a source
-  // of truth and its outstanding invalidation is satisfied.
+  // of truth and its outstanding invalidation is satisfied. Everything it
+  // changes is written as one group and taken back when that is refused.
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->regions, id);
+  undo.keep(impl_->objects, region.object);
+  undo.keep(impl_->region_index, RegionNameKey{region.object, region.name});
+  std::vector<JournalEntry> entries;
   region.lifecycle = RegionLifecycle::Retired;
   region.state = CoherenceState::Retired;
   region.dirty = region.dirty == DirtyCondition::DirtyUnpublished ? DirtyCondition::DirtyLost
                                                                   : region.dirty;
   region.evidence = EvidenceId::nil();
   region.evidence_generation = EvidenceGeneration::nil();
-  region.invalidation_pending = false;
-  region.pending_invalidation = InvalidationId::nil();
-  region.pending_invalidation_target = RegionGeneration::nil();
   region.updated_sequence = impl_->sequence;
   impl_->release_region_name_locked(region);
-
   // The invalidation record is settled as well. Left requested, it would keep a
   // write transfer pending for an acknowledgement a retired replica never gives.
   for (auto& [invalidation_id, invalidation] : impl_->invalidations) {
-    (void)invalidation_id;
     if (invalidation.region != region.id || invalidation.state != InvalidationState::Requested) {
       continue;
     }
-    invalidation.state = InvalidationState::Superseded;
-    invalidation.settled_sequence = impl_->sequence;
-    invalidation.rationale =
-        "the targeted replica was retired; the invalidation is satisfied vacuously";
-    JournalEntry invalidation_entry;
-    invalidation_entry.kind = JournalEntryKind::UpsertInvalidation;
-    invalidation_entry.invalidation = invalidation;
-    (void)impl_->append_locked(invalidation_entry);
+    undo.keep(impl_->invalidations, invalidation_id);
+    engine_detail::settle_invalidation_locked(
+        *impl_, invalidation, InvalidationState::Superseded,
+        "the targeted replica was retired; the invalidation is satisfied vacuously");
+    push_invalidation_entry(entries, invalidation);
   }
-
+  region.invalidation_pending = false;
+  region.pending_invalidation = InvalidationId::nil();
+  region.pending_invalidation_target = RegionGeneration::nil();
+  engine_detail::release_reads_of_region_locked(*impl_, region);
   const auto object_it = impl_->objects.find(region.object);
-  if (object_it != impl_->objects.end()) {
-    ObjectRecord& object = object_it->second;
-    for (ReadGrant& grant : object.reads) {
-      if (grant.region == region.id && !grant.released) grant.released = true;
-    }
-    impl_->recompute_authority_locked(object);
-    JournalEntry object_entry;
-    object_entry.kind = JournalEntryKind::UpsertObject;
-    object_entry.object = object;
-    scrub_object_for_persistence(object_entry.object);
-    (void)impl_->append_locked(object_entry);
+  if (object_it != impl_->objects.end()) push_object_entry(entries, object_it->second);
+  push_region_entry(entries, region);
+  Status written = impl_->append_many_locked(entries);
+  if (!written.ok()) {
+    undo.run();
+    return written;
   }
-
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertRegion;
-  entry.region = region;
-  Status written = impl_->append_locked(entry);
-  if (!written.ok()) return written;
   impl_->tick();
   return Status::success();
 }
@@ -489,6 +520,10 @@ Status CoherenceEngine::retire_region(RegionId id, RegionGeneration generation,
 Result<ObjectRecord> CoherenceEngine::resolve_recovery(ObjectId id, ObjectGeneration generation,
                                                    CoordinatorEpoch epoch, std::string note) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->shutting_down) {
+    return Result<ObjectRecord>::failure(
+        Status(StatusCode::ShuttingDown, "the coherence engine is shutting down"));
+  }
   if (epoch != impl_->epoch) {
     return Result<ObjectRecord>::failure(
         Status(StatusCode::StaleEpoch, "recovery resolution carries a stale coordinator epoch",
@@ -521,6 +556,8 @@ Result<ObjectRecord> CoherenceEngine::resolve_recovery(ObjectId id, ObjectGenera
   }
 
   impl_->tick();
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, id);
   object.lifecycle = ObjectLifecycle::Active;
   // The outcome is recorded truthfully: the unpublished modification is gone,
   // and the authoritative version is unchanged.
@@ -537,15 +574,15 @@ Result<ObjectRecord> CoherenceEngine::resolve_recovery(ObjectId id, ObjectGenera
                              ? std::string("operator resolved recovery: the unpublished "
                                            "modification was lost and the last authoritative "
                                            "version stands")
-                             : std::move(note);
+                             : engine_detail::bounded_text(std::move(note));
   object.updated_sequence = impl_->sequence;
-
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertObject;
-  entry.object = object;
-  scrub_object_for_persistence(entry.object);
-  Status written = impl_->append_locked(entry);
-  if (!written.ok()) return Result<ObjectRecord>::failure(written);
+  std::vector<JournalEntry> entries;
+  push_object_entry(entries, object);
+  Status written = impl_->append_many_locked(entries);
+  if (!written.ok()) {
+    undo.run();
+    return Result<ObjectRecord>::failure(written);
+  }
 
   const DecisionContext context =
       impl_->make_context(AuthorityContext{}, object.id, object.generation,
@@ -557,6 +594,9 @@ Result<ObjectRecord> CoherenceEngine::resolve_recovery(ObjectId id, ObjectGenera
 Status CoherenceEngine::retire_object(ObjectId id, ObjectGeneration generation,
                                       CoordinatorEpoch epoch) {
   std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->shutting_down) {
+    return Status(StatusCode::ShuttingDown, "the coherence engine is shutting down");
+  }
   if (epoch != impl_->epoch) {
     return Status(StatusCode::StaleEpoch, "object retirement carries a stale coordinator epoch",
                   "request=" + epoch.to_string() + " current=" + impl_->epoch.to_string());
@@ -578,7 +618,28 @@ Status CoherenceEngine::retire_object(ObjectId id, ObjectGeneration generation,
                   std::string(to_token(object.lifecycle)));
   }
   impl_->tick();
-  // Retirement revokes every live authority over the object.
+  // Retirement revokes every live authority over the object and settles what is
+  // still under way for it. All of it is one group in the journal.
+  UndoLog undo(impl_->durability_active());
+  undo.keep(impl_->objects, id);
+  std::vector<JournalEntry> entries;
+  for (auto& [invalidation_id, invalidation] : impl_->invalidations) {
+    if (invalidation.object != id || invalidation.state != InvalidationState::Requested) continue;
+    undo.keep(impl_->invalidations, invalidation_id);
+    undo.keep(impl_->regions, invalidation.region);
+    engine_detail::settle_invalidation_locked(
+        *impl_, invalidation, InvalidationState::Superseded,
+        "the coherence object was retired; the invalidation is satisfied vacuously");
+    push_invalidation_entry(entries, invalidation);
+  }
+  for (auto& [sync_id, sync] : impl_->syncs) {
+    if (sync.object != id || engine_detail::is_settled(sync.state)) continue;
+    undo.keep(impl_->syncs, sync_id);
+    sync.state = SyncState::Cancelled;
+    sync.settled_sequence = impl_->sequence;
+    sync.failure_reason = "the coherence object was retired before the transfer completed";
+    push_sync_entry(entries, sync);
+  }
   object.lifecycle = ObjectLifecycle::Retired;
   object.authority = AuthorityMode::None;
   object.writer = ParticipantId::nil();
@@ -591,19 +652,14 @@ Status CoherenceEngine::retire_object(ObjectId id, ObjectGeneration generation,
     grant.released = true;
   }
   object.updated_sequence = impl_->sequence;
-
-  JournalEntry entry;
-  entry.kind = JournalEntryKind::UpsertObject;
-  entry.object = object;
-  scrub_object_for_persistence(entry.object);
-  Status written = impl_->append_locked(entry);
-  if (!written.ok()) return written;
-
-  const std::vector<RegionId> replicas = object.replicas;
-  for (const RegionId region_id : replicas) {
+  push_object_entry(entries, object);
+  for (const RegionId region_id : object.replicas) {
     const auto region_it = impl_->regions.find(region_id);
     if (region_it == impl_->regions.end()) continue;
+    undo.keep(impl_->regions, region_id);
     RegionRecord& region = region_it->second;
+    undo.keep(impl_->region_index, RegionNameKey{region.object, region.name});
+    impl_->release_region_name_locked(region);
     region.lifecycle = RegionLifecycle::Retired;
     region.state = CoherenceState::Retired;
     region.dirty = region.dirty == DirtyCondition::DirtyUnpublished ? DirtyCondition::DirtyLost
@@ -611,10 +667,12 @@ Status CoherenceEngine::retire_object(ObjectId id, ObjectGeneration generation,
     region.evidence = EvidenceId::nil();
     region.evidence_generation = EvidenceGeneration::nil();
     region.updated_sequence = impl_->sequence;
-    JournalEntry region_entry;
-    region_entry.kind = JournalEntryKind::UpsertRegion;
-    region_entry.region = region;
-    (void)impl_->append_locked(region_entry);
+    push_region_entry(entries, region);
+  }
+  Status written = impl_->append_many_locked(entries);
+  if (!written.ok()) {
+    undo.run();
+    return written;
   }
   impl_->tick();
   return Status::success();
@@ -647,6 +705,7 @@ Result<CoherenceSnapshot> CoherenceEngine::snapshot(const SnapshotOptions& optio
     if (options.object_filter.defined() && record.id != options.object_filter) continue;
     if (options.max_objects != 0 && emitted >= options.max_objects) break;
     out.objects.push_back(record);
+    if (!options.include_reads) out.objects.back().reads.clear();
     ++emitted;
   }
   if (options.include_regions) {
@@ -690,6 +749,7 @@ Status CoherenceEngine::begin_shutdown(CoordinatorEpoch epoch) {
   if (impl_->shutting_down) return Status::success();  // idempotent
   impl_->tick();
   impl_->shutting_down = true;
+  std::vector<JournalEntry> entries;
 
   // Revoke new authority: no writer, no reader, no pending publication.
   for (auto& [object_id, object] : impl_->objects) {
@@ -705,15 +765,11 @@ Status CoherenceEngine::begin_shutdown(CoordinatorEpoch epoch) {
       JournalEntry clear;
       clear.kind = JournalEntryKind::ClearPendingPublication;
       clear.remove_object = object.id;
-      (void)impl_->append_locked(clear);
+      entries.push_back(std::move(clear));
     }
     for (ReadGrant& grant : object.reads) grant.released = true;
     object.updated_sequence = impl_->sequence;
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::UpsertObject;
-    entry.object = object;
-    scrub_object_for_persistence(entry.object);
-    (void)impl_->append_locked(entry);
+    push_object_entry(entries, object);
   }
   // Pending synchronizations are settled deterministically as cancelled rather
   // than left dangling.
@@ -726,22 +782,18 @@ Status CoherenceEngine::begin_shutdown(CoordinatorEpoch epoch) {
     sync.state = SyncState::Cancelled;
     sync.settled_sequence = impl_->sequence;
     sync.failure_reason = "coordinator shutdown";
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::UpsertSync;
-    entry.sync = sync;
-    (void)impl_->append_locked(entry);
+    push_sync_entry(entries, sync);
   }
   for (auto& [invalidation_id, invalidation] : impl_->invalidations) {
     (void)invalidation_id;
     if (invalidation.state != InvalidationState::Requested) continue;
-    invalidation.state = InvalidationState::Unknown;
-    invalidation.settled_sequence = impl_->sequence;
-    invalidation.rationale = "coordinator shutdown before acknowledgement";
-    JournalEntry entry;
-    entry.kind = JournalEntryKind::UpsertInvalidation;
-    entry.invalidation = invalidation;
-    (void)impl_->append_locked(entry);
+    engine_detail::settle_invalidation_locked(*impl_, invalidation, InvalidationState::Unknown,
+                                              "coordinator shutdown before acknowledgement");
+    push_invalidation_entry(entries, invalidation);
   }
+  // Authority is revoked even if that cannot be recorded; completing the
+  // shutdown then writes the whole state.
+  if (!impl_->append_many_locked(entries).ok()) impl_->durable_behind = true;
   const DecisionContext context =
       impl_->make_context(AuthorityContext{}, ObjectId::nil(), ObjectGeneration::nil(),
                           OwnershipGeneration::nil());
@@ -761,10 +813,20 @@ Status CoherenceEngine::complete_shutdown(CoordinatorEpoch epoch) {
   }
   if (impl_->shutdown_complete) return Status::success();
   if (impl_->config.enable_durability && impl_->store != nullptr) {
+    Status saved = Status::success();
+    if (impl_->durable_behind) saved = impl_->catch_up_locked();
     std::lock_guard<std::mutex> store_guard(impl_->store_mutex);
-    (void)impl_->store->compact(impl_->durable);
-    (void)impl_->store->flush();
-    (void)impl_->store->close();
+    // A compaction never runs while a publication reservation is in flight; the
+    // journal then stays as it is and recovery settles the reservation.
+    if (saved.ok() && impl_->in_flight_publications.empty()) {
+      saved = impl_->store->compact(impl_->durable);
+    }
+    if (saved.ok()) saved = impl_->store->flush();
+    // Reported, not swallowed: a caller that is told the shutdown completed
+    // relies on the state being on disk. It may be tried again.
+    if (!saved.ok()) return saved;
+    saved = impl_->store->close();
+    if (!saved.ok()) return saved;
   }
   impl_->shutdown_complete = true;
   return Status::success();

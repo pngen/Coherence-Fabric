@@ -1,8 +1,11 @@
 // Coherence Fabric -- Apache License 2.0 -- Copyright 2026 Summon Software Labs.
 #include "coherence/agent.hpp"
 
+#include <charconv>
+
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -16,11 +19,48 @@ namespace {
 std::int64_t parse_i64(const std::string& text, bool& ok) {
   ok = false;
   if (text.empty()) return 0;
-  char* end = nullptr;
-  const long long value = std::strtoll(text.c_str(), &end, 10);
-  if (end == nullptr || *end != '\0') return 0;
+  std::int64_t value = 0;
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return 0;
   ok = true;
   return value;
+}
+
+/// Bound on a rendered text block. A response never carries more than a frame.
+constexpr std::uint32_t kMaxRenderedText = 1u << 28;
+
+/// Value of a field in one rendered line, or empty when the line has none.
+std::string field_of(std::string_view text, std::string_view key) {
+  const std::string needle = " " + std::string(key) + "=";
+  std::size_t at = text.find(needle);
+  if (at == std::string_view::npos) return {};
+  at += needle.size();
+  return std::string(text.substr(at, text.find_first_of(" \n", at) - at));
+}
+
+/// Identity of the rendered record with exactly this name. Records are told
+/// apart by how their line begins; a name is compared whole.
+std::string find_record(std::string_view text, std::string_view prefix, std::string_view name,
+                        std::string_view after_name, std::string_view required) {
+  const std::string needle = " name=" + std::string(name) + std::string(after_name);
+  std::size_t start = 0;
+  while (start < text.size()) {
+    const std::size_t end = std::min(text.find('\n', start), text.size());
+    const std::string_view entry = text.substr(start, end - start);
+    start = end + 1;
+    if (entry.substr(0, prefix.size()) != prefix) continue;
+    const std::size_t named = entry.find(" name=");
+    if (named == std::string_view::npos || entry.compare(named, needle.size(), needle) != 0) {
+      continue;
+    }
+    if (!required.empty() &&
+        entry.substr(0, named + 1).find(required) == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view id = entry.substr(prefix.size());
+    return std::string(id.substr(0, id.find(' ')));
+  }
+  return {};
 }
 
 std::string line(std::string_view key, std::string_view value) {
@@ -127,18 +167,18 @@ Status Agent::refresh_object() {
   }
   ByteReader reader(exchange.value().payload);
   std::string text;
-  if (!reader.text(text, 1u << 20)) {
+  if (!reader.text(text, kMaxRenderedText)) {
     return Status(StatusCode::ProtocolViolation, "object query payload could not be decoded");
   }
-  auto extract = [&text](std::string_view key) -> std::string {
-    const std::string needle = std::string(key) + "=";
-    std::size_t pos = text.find(needle);
-    if (pos == std::string::npos) return {};
-    pos += needle.size();
-    std::size_t end = pos;
-    while (end < text.size() && text[end] != ' ' && text[end] != '\n') ++end;
-    return text.substr(pos, end - pos);
-  };
+  // The answer lists domains and participants as well, which have generations of
+  // their own. Only the line of the object is about the object.
+  const std::size_t entry = text.find("\n  object id=" + object_.to_string() + " ");
+  if (entry == std::string::npos) {
+    return Status(StatusCode::UnknownObject, "the coordinator no longer lists the object",
+                  object_.to_string());
+  }
+  text = text.substr(entry + 1);
+  auto extract = [&text](std::string_view key) { return field_of(text, key); };
   auto to_u64 = [](const std::string& value) -> std::uint64_t {
     if (value.empty()) return 0;
     return std::strtoull(value.c_str(), nullptr, 10);
@@ -173,33 +213,20 @@ Status Agent::ensure_object() {
     }
     ByteReader reader(exchange.value().payload);
     std::string text;
-    if (!reader.text(text, 1u << 22)) {
+    if (!reader.text(text, kMaxRenderedText)) {
       return Status(StatusCode::ProtocolViolation, "snapshot payload could not be decoded");
     }
-    const std::string needle = "name=" + options_.domain_name;
-    const std::size_t at = text.find(needle);
-    if (at != std::string::npos) {
-      const std::size_t id_at = text.rfind("domain ", at);
-      if (id_at != std::string::npos) {
-        const std::size_t start = id_at + 7;
-        const std::size_t end = text.find(' ', start);
-        domain_id_text = text.substr(start, end - start);
-      }
-    }
+    domain_id_text =
+        find_record(text, "  domain ", options_.domain_name, " generation=", std::string_view{});
     // Locate an existing object by name inside the domain.
-    const std::string object_needle = " name=" + options_.object_name + " ";
-    const std::size_t object_at = text.find(object_needle);
-    if (object_at != std::string::npos) {
-      const std::size_t id_at = text.rfind("object id=", object_at);
-      if (id_at != std::string::npos) {
-        const std::size_t start = id_at + 10;
-        const std::size_t end = text.find(' ', start);
-        object_ = ObjectId::from_value(std::strtoull(
-            text.substr(start, end - start).c_str(), nullptr, 10));
+    if (!domain_id_text.empty()) {
+      const std::string id = find_record(text, "  object id=", options_.object_name, " length=",
+                                         " domain=" + domain_id_text + " ");
+      if (!id.empty()) {
+        object_ = ObjectId::from_value(std::strtoull(id.c_str(), nullptr, 10));
       }
     }
   }
-
   if (!object_.defined()) {
     if (domain_id_text.empty()) {
       ByteWriter body;
@@ -310,9 +337,9 @@ Status Agent::register_regions() {
       switch (spec.backing) {
         case adapters::RegionBacking::SharedMapping:
           return store_.add_shared_region(spec.name, spec.segment_name, spec.length,
-                                          spec.create_segment);
+                                          spec.create_segment, requested);
         case adapters::RegionBacking::Synthetic:
-          return store_.add_synthetic_cxl_region(spec.name, spec.length, spec.seed);
+          return store_.add_synthetic_cxl_region(spec.name, spec.length, spec.seed, requested);
         case adapters::RegionBacking::HostHeap:
         case adapters::RegionBacking::DeviceLocal:
         default:
@@ -357,7 +384,9 @@ Status Agent::command_ack_pending(std::vector<std::string>& sink) {
   }
   ByteReader reader(exchange.value().payload);
   std::uint64_t count = 0;
-  if (!reader.u64(count)) return reader.status();
+  if (!reader.u64(count)) {
+    return Status(StatusCode::ProtocolViolation, "the invalidation list could not be decoded");
+  }
   if (count > 100000) {
     return Status(StatusCode::OversizedInput, "the invalidation list is implausibly large");
   }
@@ -365,7 +394,7 @@ Status Agent::command_ack_pending(std::vector<std::string>& sink) {
   for (std::uint64_t i = 0; i < count; ++i) {
     InvalidationRecord record;
     if (!decode_invalidation(reader, record, default_decode_limits())) {
-      return reader.status();
+      return Status(StatusCode::ProtocolViolation, "the invalidation list could not be decoded");
     }
     InvalidationAck acknowledgement;
     acknowledgement.context = make_context();
@@ -414,6 +443,9 @@ Status Agent::command_read(const std::vector<std::string>& args, std::vector<std
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
   }
+  if (envelope.code != StatusCode::Ok) {
+    return Status(envelope.code, envelope.message, envelope.detail);
+  }
   ByteReader reader(exchange.value().payload);
   ReadDecision decision;
   if (!decode_read_decision(reader, decision, default_decode_limits())) {
@@ -452,6 +484,9 @@ Status Agent::command_write(const std::vector<std::string>& args, std::vector<st
   ResponseEnvelope envelope;
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
+  }
+  if (envelope.code != StatusCode::Ok) {
+    return Status(envelope.code, envelope.message, envelope.detail);
   }
   ByteReader reader(exchange.value().payload);
   WriteGrant grant;
@@ -501,11 +536,16 @@ Status Agent::command_publish(const std::vector<std::string>& args, std::vector<
   }
   // Publish the authoritative bytes into the shared staging segment first. This
   // is a real cross-process byte path, not a simulation.
+  // The segment keeps the published version if the publication is refused: other
+  // participants synchronize from it.
+  std::vector<std::byte> published;
   if (staging_ != nullptr && spec != nullptr) {
     if (!checked_range(spec->offset, spec->length, staging_->length())) {
       return Status(StatusCode::InvalidArgument,
                     "the region extent lies outside the staging segment");
     }
+    published.assign(staging_->data() + spec->offset,
+                     staging_->data() + spec->offset + spec->length);
     std::memcpy(staging_->data() + spec->offset, stored->bytes().data(),
                 static_cast<std::size_t>(spec->length));
   }
@@ -528,6 +568,14 @@ Status Agent::command_publish(const std::vector<std::string>& args, std::vector<
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
   }
+  const auto restore_staging = [&]() {
+    if (published.empty()) return;
+    std::memcpy(staging_->data() + spec->offset, published.data(), published.size());
+  };
+  if (envelope.code != StatusCode::Ok) {
+    restore_staging();
+    return Status(envelope.code, envelope.message, envelope.detail);
+  }
   ByteReader reader(exchange.value().payload);
   PublicationReceipt receipt;
   if (!decode_publication(reader, receipt, default_decode_limits())) {
@@ -542,6 +590,8 @@ Status Agent::command_publish(const std::vector<std::string>& args, std::vector<
   if (receipt.state == PublicationState::Committed) {
     authoritative_version_ = receipt.version;
     region_versions_[region] = receipt.version;
+  } else {
+    restore_staging();
   }
   return Status::success();
 }
@@ -588,6 +638,9 @@ Status Agent::command_sync_begin(const std::vector<std::string>& args,
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
   }
+  if (envelope.code != StatusCode::Ok) {
+    return Status(envelope.code, envelope.message, envelope.detail);
+  }
   ByteReader reader(exchange.value().payload);
   SyncOutcome outcome;
   if (!decode_sync_outcome(reader, outcome, default_decode_limits())) {
@@ -620,8 +673,13 @@ Status Agent::command_sync_complete(const std::vector<std::string>& args,
   if (args.size() < 3) {
     return Status(StatusCode::InvalidArgument, "sync-complete requires a synchronization identity");
   }
+  bool operation_ok = false;
+  const std::int64_t operation_number = parse_i64(args[2], operation_ok);
+  if (!operation_ok || operation_number <= 0) {
+    return Status(StatusCode::InvalidArgument, "bad synchronization identity", args[2]);
+  }
   const SyncOperationId operation =
-      SyncOperationId::from_value(std::strtoull(args[2].c_str(), nullptr, 10));
+      SyncOperationId::from_value(static_cast<std::uint64_t>(operation_number));
   adapters::StoredRegion* stored = store_.find(destination);
   if (stored == nullptr) {
     return Status(StatusCode::UnknownRegion, "the local destination region is missing");
@@ -678,6 +736,9 @@ Status Agent::command_sync_complete(const std::vector<std::string>& args,
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
   }
+  if (envelope.code != StatusCode::Ok) {
+    return Status(envelope.code, envelope.message, envelope.detail);
+  }
   ByteReader reader(exchange.value().payload);
   SyncOutcome outcome;
   if (!decode_sync_outcome(reader, outcome, default_decode_limits())) {
@@ -719,6 +780,9 @@ Status Agent::command_invalidate(const std::vector<std::string>& args,
   ResponseEnvelope envelope;
   if (!decode_exchange_envelope(exchange.value(), envelope)) {
     return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
+  }
+  if (envelope.code != StatusCode::Ok) {
+    return Status(envelope.code, envelope.message, envelope.detail);
   }
   ByteReader reader(exchange.value().payload);
   InvalidationOutcome outcome;
@@ -866,7 +930,7 @@ Status Agent::execute(std::string_view command, std::vector<std::string>& sink) 
       return Status(StatusCode::ProtocolViolation, "response envelope could not be decoded");
     }
     sink.push_back(line("release_status", status_code_name(envelope.code)));
-    write_held_ = false;
+    if (envelope.code == StatusCode::Ok) write_held_ = false;
     return Status::success();
   }
   if (verb == "release-read") {
@@ -904,7 +968,7 @@ Status Agent::execute(std::string_view command, std::vector<std::string>& sink) 
     }
     ByteReader reader(exchange.value().payload);
     std::string text;
-    if (!reader.text(text, 1u << 22)) {
+    if (!reader.text(text, kMaxRenderedText)) {
       return Status(StatusCode::ProtocolViolation, "text payload could not be decoded");
     }
     sink.push_back(text);

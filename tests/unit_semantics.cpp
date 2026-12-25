@@ -13,6 +13,7 @@
 #include "coherence/bytes.hpp"
 #include "coherence/engine.hpp"
 #include "coherence/persistence.hpp"
+#include "contract_support.hpp"
 #include "test_framework.hpp"
 
 namespace {
@@ -1521,6 +1522,562 @@ CF_TEST(a_publication_never_brings_a_retired_replica_back) {
   const coherence::RegionRecord after = fixture.engine->get_region(region.id).value();
   CF_EXPECT(after.lifecycle == coherence::RegionLifecycle::Retired);
   CF_EXPECT(after.state == coherence::CoherenceState::Retired);
+}
+
+// ---------------------------------------------------------------------------
+// Authority, contents and settlement across competing operations.
+// ---------------------------------------------------------------------------
+using cfcontract::version;
+using cfcontract::World;
+
+namespace {
+
+coherence::CoherencePolicy relaxed_policy() {
+  coherence::CoherencePolicy policy = coherence::eventual_policy(8, "relaxed");
+  policy.dirty_loss_policy = coherence::DirtyLossPolicy::ReportLost;
+  return policy;
+}
+
+bool served_stale(World& world, const coherence::ParticipantRecord& who,
+                  const coherence::RegionRecord& region) {
+  const auto decision = world.engine->acquire_read(world.reading(who, region.id));
+  return decision.has_value() &&
+         (decision.value().outcome == coherence::ReadOutcome::ReadStaleAllowed ||
+          decision.value().outcome == coherence::ReadOutcome::ReadCurrent);
+}
+
+}  // namespace
+
+CF_TEST(a_policy_that_forbids_writes_also_binds_the_present_writer) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.modify(world.alpha, region).has_value());
+  coherence::CoherencePolicy read_only = world.engine->get_policy(world.object).value();
+  const coherence::PolicyGeneration expected = read_only.generation;
+  read_only.write_ownership = coherence::WriteOwnershipMode::ReadOnlyObject;
+  const auto changed =
+      world.engine->set_policy(world.object, world.record().generation, expected, read_only);
+  CF_REQUIRE(changed.has_value());
+  CF_EXPECT(!world.modify(world.alpha, region).has_value());
+  const auto receipt = world.engine->publish(world.publication(world.alpha, region, 2));
+  CF_EXPECT(!receipt.has_value() ||
+            receipt.value().state != coherence::PublicationState::Committed);
+  CF_EXPECT(world.record().authoritative_version == version(1));
+}
+
+CF_TEST(a_retired_object_keeps_its_policy) {
+  World world;
+  const auto record = world.record();
+  CF_REQUIRE(
+      world.engine->retire_object(world.object, record.generation, world.engine->epoch()).ok());
+  const auto changed = world.engine->set_policy(world.object, record.generation,
+                                                record.policy_generation, relaxed_policy());
+  CF_EXPECT(!changed.has_value());
+  CF_EXPECT(world.record().policy_generation == record.policy_generation);
+}
+
+CF_TEST(a_region_identity_at_the_end_of_the_range_is_refused) {
+  World world;
+  auto last = world.registration(world.alpha, "last");
+  last.requested_id = coherence::RegionId::from_value(UINT64_MAX);
+  CF_EXPECT(!world.engine->register_region(last).has_value());
+  const auto next = world.engine->register_region(world.registration(world.alpha, "next"));
+  CF_REQUIRE(next.has_value());
+  CF_EXPECT(next.value().id.defined());
+}
+
+CF_TEST(a_replica_identity_is_never_shared) {
+  World world;
+  auto first = world.registration(world.alpha, "first");
+  first.requested_replica = coherence::ReplicaId::from_value(7);
+  CF_REQUIRE(world.engine->register_region(first).has_value());
+  auto second = world.registration(world.beta, "second");
+  second.requested_replica = coherence::ReplicaId::from_value(7);
+  CF_EXPECT(world.engine->register_region(second).code() ==
+            coherence::StatusCode::DuplicateIdentity);
+}
+
+CF_TEST(a_replica_cannot_be_declared_at_a_version_that_was_never_published) {
+  World world;
+  CF_REQUIRE(world.establish(world.alpha, world.add(world.alpha, "a")));
+  auto ahead = world.registration(world.beta, "ahead");
+  ahead.initial_version = version(5);
+  CF_EXPECT(!world.engine->register_region(ahead).has_value());
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(nothing_is_retired_once_the_shutdown_has_begun) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.engine->begin_shutdown(world.engine->epoch()).ok());
+  CF_EXPECT(!world.engine->retire_region(region.id, region.generation, world.engine->epoch()).ok());
+  CF_EXPECT(!world.engine
+                 ->retire_object(world.object, world.record().generation, world.engine->epoch())
+                 .ok());
+  CF_EXPECT(world.record().lifecycle != coherence::ObjectLifecycle::Retired);
+}
+
+CF_TEST(retiring_an_object_settles_what_is_under_way_for_it) {
+  World world;
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  CF_REQUIRE(world.begin(world.beta, target).has_value());
+  CF_REQUIRE(world.engine->invalidate(world.invalidation(source)).has_value());
+  CF_REQUIRE(
+      world.engine->retire_object(world.object, world.record().generation, world.engine->epoch())
+          .ok());
+  const auto snapshot = world.engine->snapshot().value();
+  for (const auto& invalidation : snapshot.invalidations) {
+    CF_EXPECT(invalidation.state != coherence::InvalidationState::Requested);
+  }
+  for (const auto& sync : snapshot.syncs) {
+    CF_EXPECT(sync.state != coherence::SyncState::Requested);
+  }
+  CF_EXPECT(world.record().outstanding_invalidations.empty());
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_snapshot_without_reads_has_none) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.give_up(world.alpha).has_value());
+  CF_REQUIRE(world.engine->acquire_read(world.reading(world.alpha, region.id)).has_value());
+  CF_EXPECT(!world.engine->snapshot().value().objects.front().reads.empty());
+  coherence::SnapshotOptions options;
+  options.include_reads = false;
+  CF_EXPECT(world.engine->snapshot(options).value().objects.front().reads.empty());
+}
+
+CF_TEST(evidence_ages_from_the_observation_it_records) {
+  coherence::CoherencePolicy policy = coherence::strict_policy("aging");
+  policy.evidence_max_age_operations = 6;
+  World world(policy);
+  const auto region = world.add(world.alpha, "a");
+  const auto other = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  // Nothing observes the replica here. A refused acknowledgement or a repeated
+  // invalidation of it changes its record all the same.
+  for (int i = 0; i < 6; ++i) {
+    CF_REQUIRE(world.engine->invalidate(world.invalidation(other, false)).has_value());
+  }
+  const auto pending = world.engine->invalidate(world.invalidation(region));
+  CF_REQUIRE(pending.has_value());
+  const auto decision = world.engine->explain_read(world.reading(world.alpha, region.id));
+  CF_REQUIRE(decision.has_value());
+  CF_EXPECT(!decision.value().evidence_fresh);
+  CF_EXPECT(decision.value().outcome != coherence::ReadOutcome::ReadCurrent);
+}
+
+CF_TEST(the_lowest_current_replica_is_selected_whatever_was_read_before) {
+  World world;
+  const auto low = world.add(world.beta, "low");
+  const auto high = world.add(world.alpha, "high");
+  CF_REQUIRE(low.id < high.id);
+  CF_REQUIRE(world.establish(world.alpha, high));
+  CF_REQUIRE(world.engine->acquire_read(world.reading(world.beta)).value().region == high.id);
+  const auto plan = world.begin(world.beta, low);
+  CF_REQUIRE(plan.has_value());
+  CF_REQUIRE(world.engine->complete_sync(world.completion(world.beta, low, plan.value()))
+                 .value()
+                 .state == coherence::SyncState::Completed);
+  CF_EXPECT(world.engine->acquire_read(world.reading(world.beta)).value().region == low.id);
+}
+
+CF_TEST(released_leases_leave_room_for_live_ones) {
+  coherence::EngineConfig config;
+  config.max_reads_per_object = 2;
+  World world(coherence::strict_policy("p"), false, config);
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.give_up(world.alpha).has_value());
+  for (int i = 0; i < 3; ++i) {
+    const auto read = world.engine->acquire_read(world.reading(world.alpha, region.id));
+    CF_REQUIRE(read.has_value() && read.value().lease.defined());
+    coherence::ReleaseRequest release;
+    release.context = world.context(world.alpha);
+    release.lease = read.value().lease;
+    CF_EXPECT(world.engine->release(release).has_value());
+  }
+  const auto live = world.engine->acquire_read(world.reading(world.alpha, region.id));
+  CF_REQUIRE(live.has_value());
+  bool tracked = false;
+  for (const auto& grant : world.record().reads) {
+    tracked = tracked || (grant.lease == live.value().lease && !grant.released);
+  }
+  CF_EXPECT(tracked);
+}
+
+CF_TEST(an_unpublished_modification_is_read_by_its_holder_only) {
+  World world(relaxed_policy());
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.modify(world.alpha, region).has_value());
+  CF_EXPECT(!served_stale(world, world.beta, region));
+}
+
+CF_TEST(discarded_modifications_are_not_served_as_the_version_they_replaced) {
+  World world(relaxed_policy());
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.modify(world.alpha, region).has_value());
+  CF_REQUIRE(world.give_up(world.alpha).has_value());
+  CF_EXPECT(world.region(region).version != version(1));
+  CF_EXPECT(!served_stale(world, world.beta, region));
+}
+
+CF_TEST(contents_that_were_never_verified_do_not_become_stale_ones) {
+  World world(relaxed_policy());
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  auto declared = world.registration(world.beta, "declared");
+  declared.initial_version = version(1);
+  const auto unverified = world.engine->register_region(declared);
+  CF_REQUIRE(unverified.has_value());
+  CF_REQUIRE(
+      world.engine->invalidate(world.invalidation(unverified.value(), false)).has_value());
+  CF_EXPECT(!served_stale(world, world.beta, unverified.value()));
+}
+
+CF_TEST(a_replica_declared_read_only_gets_no_write_authority) {
+  World world;
+  auto declared = world.registration(world.alpha, "a");
+  declared.declared_writable = false;
+  const auto region = world.engine->register_region(declared);
+  CF_REQUIRE(region.has_value());
+  CF_REQUIRE(world.observe(world.alpha, region.value(), 1, 1).has_value());
+  const auto grant = world.write(world.alpha, region.value());
+  CF_EXPECT(!grant.has_value() || !grant.value().granted);
+}
+
+CF_TEST(an_acknowledgement_for_another_generation_settles_nothing) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  const auto pending = world.engine->invalidate(world.invalidation(region));
+  CF_REQUIRE(pending.has_value());
+  auto foreign = world.acknowledgement(world.alpha, region, pending.value().invalidation);
+  foreign.replica_generation = region.replica_generation.next();
+  (void)world.engine->acknowledge_invalidation(foreign);
+  CF_EXPECT_EQ_U(world.record().outstanding_invalidations.size(), 1u);
+  CF_EXPECT(world.region(region).invalidation_pending);
+  const auto genuine = world.engine->acknowledge_invalidation(
+      world.acknowledgement(world.alpha, region, pending.value().invalidation));
+  CF_REQUIRE(genuine.has_value());
+  CF_EXPECT(world.region(region).state != coherence::CoherenceState::Current);
+}
+
+CF_TEST(an_unpublished_modification_cannot_be_invalidated_from_outside) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.modify(world.alpha, region).has_value());
+  (void)world.engine->invalidate(world.invalidation(region, false));
+  CF_EXPECT(world.region(region).state == coherence::CoherenceState::Dirty);
+  const auto receipt = world.engine->publish(world.publication(world.alpha, region, 2));
+  CF_REQUIRE(receipt.has_value());
+  CF_EXPECT(receipt.value().state == coherence::PublicationState::Committed);
+}
+
+CF_TEST(a_writer_first_gives_up_the_contents_it_was_told_to_give_up) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.engine->invalidate(world.invalidation(region)).has_value());
+  CF_EXPECT(!world.modify(world.alpha, region).has_value());
+  CF_EXPECT(world.region(region).state != coherence::CoherenceState::Dirty);
+}
+
+CF_TEST(fencing_leaves_no_settled_invalidation_outstanding) {
+  World world;
+  const auto region = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.beta, region));
+  CF_REQUIRE(world.engine->invalidate(world.invalidation(region)).has_value());
+  CF_REQUIRE(
+      world.engine->fence_participant(world.beta.id, world.engine->epoch(), "lost").has_value());
+  CF_EXPECT(world.record().outstanding_invalidations.empty());
+  CF_EXPECT(!world.region(region).invalidation_pending);
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_lease_ends_with_the_contents_it_was_granted_for) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_REQUIRE(world.give_up(world.alpha).has_value());
+  CF_REQUIRE(world.engine->acquire_read(world.reading(world.beta, region.id)).has_value());
+  CF_REQUIRE(
+      world.engine->fence_participant(world.alpha.id, world.engine->epoch(), "lost").has_value());
+  for (const auto& grant : world.record().reads) CF_EXPECT(grant.released);
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_request_identity_is_not_answered_with_the_publication_of_another) {
+  World world;
+  const auto first = world.add(world.alpha, "a");
+  const auto second = world.add(world.beta, "b");
+  CF_REQUIRE(world.observe(world.alpha, first, 1, 1).has_value());
+  CF_REQUIRE(world.write(world.alpha, first).value().may_mutate_now);
+  const auto original = world.publication(world.alpha, first, 1);
+  CF_REQUIRE(world.engine->publish(original).value().state ==
+             coherence::PublicationState::Committed);
+  auto reused = world.publication(world.beta, second, 2);
+  reused.context.request = original.context.request;
+  const auto receipt = world.engine->publish(reused);
+  CF_EXPECT(!receipt.has_value() ||
+            receipt.value().state != coherence::PublicationState::Committed);
+  // The genuine retry is still answered with the original publication.
+  const auto retried = world.engine->publish(original);
+  CF_REQUIRE(retried.has_value());
+  CF_EXPECT(retried.value().idempotent_replay);
+  CF_EXPECT(retried.value().version == version(1));
+}
+
+CF_TEST(a_repeated_receipt_claims_durability_only_where_there_is_a_store) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.observe(world.alpha, region, 1, 1).has_value());
+  CF_REQUIRE(world.write(world.alpha, region).value().may_mutate_now);
+  const auto request = world.publication(world.alpha, region, 1);
+  const auto first = world.engine->publish(request);
+  CF_REQUIRE(first.has_value());
+  const auto again = world.engine->publish(request);
+  CF_REQUIRE(again.has_value() && again.value().idempotent_replay);
+  CF_EXPECT(!first.value().durable);
+  CF_EXPECT(!again.value().durable);
+}
+
+CF_TEST(a_publication_supersedes_every_other_modification_of_the_writer) {
+  World world;
+  const auto first = world.add(world.alpha, "a1", 0, 2048);
+  const auto second = world.add(world.alpha, "a2", 2048, 2048);
+  CF_REQUIRE(world.establish(world.alpha, first));
+  const auto plan = world.begin(world.alpha, second);
+  CF_REQUIRE(plan.has_value());
+  CF_REQUIRE(
+      world.engine->complete_sync(world.completion(world.alpha, second, plan.value())).has_value());
+  CF_REQUIRE(world.write(world.alpha, first).value().may_mutate_now);
+  CF_REQUIRE(world.modify(world.alpha, first).has_value());
+  CF_REQUIRE(world.modify(world.alpha, second).has_value());
+  CF_REQUIRE(world.engine->publish(world.publication(world.alpha, first, 2)).value().state ==
+             coherence::PublicationState::Committed);
+  CF_EXPECT(world.region(second).dirty != coherence::DirtyCondition::DirtyUnpublished);
+  CF_EXPECT(world.region(second).state != coherence::CoherenceState::Dirty);
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_version_that_was_never_published_cannot_be_observed) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  const auto other = world.add(world.beta, "b");
+  CF_EXPECT(!world.observe(world.beta, other, 9, 1).has_value());
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(settled_transfers_leave_room_for_new_ones) {
+  coherence::EngineConfig config;
+  config.max_inflight_syncs = 1;
+  World world(coherence::strict_policy("p"), false, config);
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto first = world.begin(world.beta, target);
+  CF_REQUIRE(first.has_value());
+  CF_EXPECT(world.begin(world.beta, target).code() == coherence::StatusCode::CapacityExceeded);
+  CF_REQUIRE(
+      world.engine->complete_sync(world.completion(world.beta, target, first.value())).has_value());
+  CF_EXPECT(world.begin(world.beta, target).has_value());
+}
+
+CF_TEST(a_replica_is_not_synchronized_from_itself) {
+  World world;
+  const auto region = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.alpha, region));
+  CF_EXPECT(!world.begin(world.alpha, region, region.id).has_value());
+  CF_EXPECT(world.region(region).state == coherence::CoherenceState::Current);
+}
+
+CF_TEST(an_unpublished_modification_is_not_the_target_of_a_transfer) {
+  World world;
+  const auto source = world.add(world.alpha, "a1");
+  const auto target = world.add(world.alpha, "a2");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto plan = world.begin(world.alpha, target);
+  CF_REQUIRE(plan.has_value());
+  CF_REQUIRE(
+      world.engine->complete_sync(world.completion(world.alpha, target, plan.value())).has_value());
+  CF_REQUIRE(world.modify(world.alpha, target).has_value());
+  // The writer's other replica is still current and could be the source.
+  CF_REQUIRE(world.region(source).state == coherence::CoherenceState::Current);
+  CF_EXPECT(!world.begin(world.alpha, target).has_value());
+  CF_EXPECT(world.region(target).state == coherence::CoherenceState::Dirty);
+}
+
+CF_TEST(a_transfer_needs_a_source_that_fills_its_destination) {
+  World world;
+  const auto part = world.add(world.alpha, "part", 0, 1024);
+  const auto whole = world.add(world.beta, "whole");
+  CF_REQUIRE(world.establish(world.alpha, part));
+  CF_EXPECT(!world.begin(world.beta, whole, part.id).has_value());
+  CF_EXPECT(!world.begin(world.beta, whole).has_value());
+}
+
+CF_TEST(a_transfer_that_cannot_be_verified_does_not_begin) {
+  coherence::CoherencePolicy open = relaxed_policy();
+  open.require_content_fingerprint = false;
+  World world(open);
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  coherence::RevalidateRequest unprinted;
+  unprinted.context = world.context(world.alpha);
+  unprinted.region = source.id;
+  unprinted.region_generation = source.generation;
+  unprinted.observed_version = version(1);
+  CF_REQUIRE(world.engine->revalidate_region(unprinted).has_value());
+  CF_REQUIRE(world.write(world.alpha, source).value().may_mutate_now);
+  auto request = world.publication(world.alpha, source, 1);
+  request.content = coherence::ContentFingerprint{};
+  CF_REQUIRE(world.engine->publish(request).value().state ==
+             coherence::PublicationState::Committed);
+  CF_REQUIRE(world.engine
+                 ->set_policy(world.object, world.record().generation,
+                              world.record().policy_generation, coherence::strict_policy("strict"))
+                 .has_value());
+  const auto plan = world.begin(world.beta, target);
+  if (plan.has_value()) {
+    (void)world.engine->complete_sync(world.completion(world.beta, target, plan.value()));
+  }
+  CF_EXPECT(world.region(target).state != coherence::CoherenceState::Current);
+}
+
+CF_TEST(a_transfer_that_moved_nothing_certifies_nothing) {
+  coherence::CoherencePolicy open = relaxed_policy();
+  open.require_content_fingerprint = false;
+  World world(open);
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto plan = world.begin(world.beta, target);
+  CF_REQUIRE(plan.has_value());
+  auto unmoved = world.completion(world.beta, target, plan.value());
+  unmoved.content_moved = false;
+  (void)world.engine->complete_sync(unmoved);
+  CF_EXPECT(world.region(target).state != coherence::CoherenceState::Current);
+}
+
+CF_TEST(a_completion_leaves_a_modification_made_meanwhile_alone) {
+  World world;
+  const auto source = world.add(world.beta, "b");
+  const auto target = world.add(world.alpha, "a");
+  CF_REQUIRE(world.establish(world.beta, source));
+  const auto plan = world.begin(world.alpha, target);
+  CF_REQUIRE(plan.has_value());
+  CF_REQUIRE(world.observe(world.alpha, target, 1, 1).has_value());
+  CF_REQUIRE(world.give_up(world.beta).has_value());
+  const auto grant = world.write(world.alpha, target);
+  CF_REQUIRE(grant.has_value() && grant.value().granted);
+  for (const auto& required : grant.value().required_invalidations) {
+    (void)world.engine->acknowledge_invalidation(
+        world.acknowledgement(world.beta, source, required.id));
+  }
+  CF_REQUIRE(world.modify(world.alpha, target).has_value());
+  (void)world.engine->complete_sync(world.completion(world.alpha, target, plan.value()));
+  CF_EXPECT(world.region(target).state == coherence::CoherenceState::Dirty);
+  CF_EXPECT(world.region(target).dirty == coherence::DirtyCondition::DirtyUnpublished);
+}
+
+CF_TEST(a_failure_report_does_not_bring_a_retired_replica_back) {
+  World world;
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto plan = world.begin(world.beta, target);
+  CF_REQUIRE(plan.has_value());
+  CF_REQUIRE(
+      world.engine->retire_region(target.id, target.generation, world.engine->epoch()).ok());
+  (void)world.fail(world.beta, plan.value());
+  CF_EXPECT(world.region(target).state == coherence::CoherenceState::Retired);
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_repeated_failure_report_has_no_second_effect) {
+  World world;
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto failed = world.begin(world.beta, target);
+  CF_REQUIRE(failed.has_value());
+  CF_REQUIRE(world.fail(world.beta, failed.value()).has_value());
+  const auto next = world.begin(world.beta, target);
+  CF_REQUIRE(next.has_value());
+  CF_REQUIRE(
+      world.engine->complete_sync(world.completion(world.beta, target, next.value())).has_value());
+  (void)world.fail(world.beta, failed.value());
+  CF_EXPECT(world.region(target).state == coherence::CoherenceState::Current);
+}
+
+CF_TEST(a_failure_report_needs_live_authority) {
+  World world;
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.establish(world.alpha, source));
+  const auto plan = world.begin(world.beta, target);
+  CF_REQUIRE(plan.has_value());
+  coherence::SyncFailRequest late;
+  late.context = world.context(world.beta);
+  late.context.epoch = world.engine->epoch().next();
+  late.operation = plan.value().operation;
+  CF_EXPECT(!world.engine->fail_sync(late).has_value());
+}
+
+CF_TEST(a_transfer_completes_before_anything_was_published) {
+  World world;
+  const auto source = world.add(world.alpha, "a");
+  const auto target = world.add(world.beta, "b");
+  CF_REQUIRE(world.observe(world.alpha, source, 1, 1).has_value());
+  const auto plan = world.begin(world.beta, target);
+  CF_REQUIRE(plan.has_value());
+  const auto done = world.engine->complete_sync(world.completion(world.beta, target, plan.value()));
+  CF_REQUIRE(done.has_value());
+  CF_EXPECT(done.value().state == coherence::SyncState::Completed);
+}
+
+CF_TEST(a_fenced_incarnation_is_not_live_after_registering_again) {
+  World world;
+  CF_REQUIRE(
+      world.engine->fence_participant(world.alpha.id, world.engine->epoch(), "lost").has_value());
+  const auto again =
+      world.engine->register_participant("alpha", world.alpha.boot, world.engine->epoch(), "");
+  CF_REQUIRE(again.has_value());
+  CF_EXPECT(again.value().lifecycle == coherence::ParticipantLifecycle::Fenced);
+  CF_EXPECT(!again.value().live);
+  CF_EXPECT_AUDIT_CLEAN(world.engine->audit());
+}
+
+CF_TEST(a_superseded_incarnation_never_replaces_its_successor) {
+  World world;
+  const auto successor = world.join("alpha");
+  CF_REQUIRE(successor.boot != world.alpha.boot);
+  const auto returned =
+      world.engine->register_participant("alpha", world.alpha.boot, world.engine->epoch(), "");
+  CF_EXPECT(!returned.has_value());
+  const auto live = world.engine->get_participant(successor.id).value();
+  CF_EXPECT(live.boot == successor.boot);
+  CF_EXPECT(live.lifecycle == coherence::ParticipantLifecycle::Active);
+}
+
+CF_TEST(a_participant_that_reconnects_is_active_again) {
+  World world;
+  CF_REQUIRE(world.engine
+                 ->mark_session_closed(world.alpha.id, world.alpha.boot, world.engine->epoch())
+                 .has_value());
+  CF_REQUIRE(world.engine->get_participant(world.alpha.id).value().lifecycle ==
+             coherence::ParticipantLifecycle::Degraded);
+  const auto again = world.join("alpha", world.alpha.boot);
+  CF_EXPECT(again.lifecycle == coherence::ParticipantLifecycle::Active);
 }
 
 CF_TEST_MAIN()

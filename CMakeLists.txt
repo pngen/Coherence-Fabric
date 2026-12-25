@@ -104,6 +104,8 @@ target_include_directories(coherence_fabric
 target_compile_features(coherence_fabric PUBLIC cxx_std_20)
 set_target_properties(coherence_fabric PROPERTIES
   CXX_EXTENSIONS OFF
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR})
@@ -114,11 +116,10 @@ if(BUILD_SHARED_LIBS)
     PRIVATE COHERENCE_FABRIC_BUILD_SHARED)
 endif()
 
+find_package(Threads REQUIRED)
+target_link_libraries(coherence_fabric PUBLIC Threads::Threads)
 if(WIN32)
   target_link_libraries(coherence_fabric PRIVATE ws2_32 bcrypt)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(coherence_fabric PUBLIC Threads::Threads)
 endif()
 
 coherence_fabric_apply_warnings(coherence_fabric)
@@ -191,6 +192,8 @@ if(COHERENCE_FABRIC_CUDA_ENABLED)
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_SEPARABLE_COMPILATION OFF
+    WINDOWS_EXPORT_ALL_SYMBOLS ON
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     POSITION_INDEPENDENT_CODE ON)
   if(MSVC)
     # Host flags go to the C++ translation unit only. nvcc would otherwise treat

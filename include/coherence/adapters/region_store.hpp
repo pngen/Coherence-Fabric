@@ -100,12 +100,14 @@ class COHERENCE_API RegionStore {
   /// A shared mapping. When create is true the segment is created and
   /// zero-filled; otherwise an existing segment is attached.
   Result<RegionId> add_shared_region(std::string name, const std::string& segment_name,
-                                     std::uint64_t length, bool create);
+                                     std::uint64_t length, bool create,
+                                     RegionId requested = RegionId::nil());
 
   /// A synthetic CXL-class region. There is no physical CXL hardware behind it
   /// and the evidence class records that fact.
   Result<RegionId> add_synthetic_cxl_region(std::string name, std::uint64_t length,
-                                            std::uint64_t seed);
+                                            std::uint64_t seed,
+                                            RegionId requested = RegionId::nil());
 
   /// Register externally owned bytes (for example a CUDA allocation). The
   /// caller remains responsible for the lifetime of the allocation.

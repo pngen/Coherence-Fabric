@@ -342,6 +342,8 @@ int run_demo(Embedded& state, const Args& args) {
   // and is reported as such.
   {
     const auto synthetic_record = engine.get_region(region_synthetic);
+    // Only a replica that holds the published bytes can be verified at that version.
+    const Status copied = state.store.copy_and_verify(region_b, region_synthetic);
     coherence::RevalidateRequest request;
     request.context = authority_for(state, object_id);
     request.region = region_synthetic;
@@ -350,7 +352,7 @@ int run_demo(Embedded& state, const Args& args) {
     request.content = coherence::fingerprint_bytes(state.store.at(region_synthetic).bytes());
     const auto updated = engine.revalidate_region(request);
     report.check("synthetic_cxl_region_revalidated",
-                 updated.has_value(),
+                 copied.ok() && updated.has_value(),
                  updated.has_value() ? std::string(coherence::to_token(updated.value().state))
                                      : updated.status().to_string());
     report.check("synthetic_cxl_evidence_class",

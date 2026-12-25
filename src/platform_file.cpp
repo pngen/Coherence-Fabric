@@ -52,6 +52,24 @@ std::filesystem::path unique_sibling(const std::filesystem::path& path) {
 
 constexpr std::size_t kMaxTransferChunk = 0x40000000u;  // 1 GiB
 
+#if !defined(_WIN32)
+/// A created or renamed file is on disk only once its directory entry is.
+Status sync_parent_directory(const std::filesystem::path& path) {
+  const std::filesystem::path dir = path.parent_path();
+  const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return system_error_status(StatusCode::PersistenceFailure, "cannot open directory", dir);
+  }
+  const int synced = ::fsync(fd);
+  const Status result = synced == 0
+                            ? Status::success()
+                            : system_error_status(StatusCode::PersistenceFailure,
+                                                  "directory durability barrier failed", dir);
+  ::close(fd);
+  return result;
+}
+#endif
+
 } // namespace
 
 FileHandle::~FileHandle() { (void)close(); }
@@ -106,6 +124,13 @@ Result<FileHandle> FileHandle::open_append(const std::filesystem::path& path) {
     ::close(fd);
     return Result<FileHandle>::failure(
         system_error_status(StatusCode::PersistenceFailure, "cannot size file", path));
+  }
+  if (st.st_size == 0) {
+    Status synced = sync_parent_directory(path);
+    if (!synced.ok()) {
+      ::close(fd);
+      return Result<FileHandle>::failure(synced);
+    }
   }
   handle.handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd));
   handle.size_ = static_cast<std::uint64_t>(st.st_size);
@@ -230,6 +255,10 @@ Result<FileReadResult> read_entire_file(const std::filesystem::path& path,
 #else
   {
     const int probe = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (probe < 0 && errno == ENOENT) {
+      return Result<FileReadResult>::failure(Status(
+          StatusCode::UnknownRequest, "file does not exist or is a directory", path.string()));
+    }
     if (probe < 0) {
       return Result<FileReadResult>::failure(
           system_error_status(StatusCode::PersistenceFailure, "cannot open file", path));
@@ -343,14 +372,39 @@ Status atomic_replace_file(const std::filesystem::path& path, ByteSpan data) {
     (void)remove_file(temp);
     return system_error_status(StatusCode::PersistenceFailure, "atomic replace failed", path);
   }
-  const std::filesystem::path dir = path.parent_path();
-  const int dir_fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_CLOEXEC);
-  if (dir_fd >= 0) {
-    (void)::fsync(dir_fd);
-    ::close(dir_fd);
-  }
+  Status synced = sync_parent_directory(path);
+  if (!synced.ok()) return synced;
 #endif
   return Status::success();
+}
+
+Status truncate_file(const std::filesystem::path& path, std::uint64_t size) {
+#if defined(_WIN32)
+  HANDLE native = ::CreateFileW(path.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (native == INVALID_HANDLE_VALUE) {
+    return system_error_status(StatusCode::PersistenceFailure, "cannot open file", path);
+  }
+  LARGE_INTEGER position{};
+  position.QuadPart = static_cast<LONGLONG>(size);
+  Status result = Status::success();
+  if (::SetFilePointerEx(native, position, nullptr, FILE_BEGIN) == 0 ||
+      ::SetEndOfFile(native) == 0 || ::FlushFileBuffers(native) == 0) {
+    result = system_error_status(StatusCode::PersistenceFailure, "cannot truncate file", path);
+  }
+  ::CloseHandle(native);
+#else
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return system_error_status(StatusCode::PersistenceFailure, "cannot open file", path);
+  }
+  Status result = Status::success();
+  if (::ftruncate(fd, static_cast<off_t>(size)) != 0 || ::fsync(fd) != 0) {
+    result = system_error_status(StatusCode::PersistenceFailure, "cannot truncate file", path);
+  }
+  ::close(fd);
+#endif
+  return result;
 }
 
 Status ensure_directory(const std::filesystem::path& path) {

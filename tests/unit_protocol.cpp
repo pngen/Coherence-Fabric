@@ -2,12 +2,17 @@
 //
 // Framing and protocol validation coverage, including malformed input.
 #include <chrono>
+#include <filesystem>
 #include <future>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "coherence/adapters/region_store.hpp"
+#include "coherence/agent.hpp"
 #include "coherence/client.hpp"
+#include "coherence/codec.hpp"
 #include "coherence/coordinator.hpp"
 #include "coherence/protocol.hpp"
 #include "coherence/transport.hpp"
@@ -342,6 +347,353 @@ CF_TEST(observer_sessions_count_against_the_session_bound) {
   CF_EXPECT(!second_status.ok());
   CF_EXPECT(second_status.code() == coherence::StatusCode::CapacityExceeded);
   CF_EXPECT_EQ_U(sessions, 1u);
+}
+
+// ---------------------------------------------------------------------------
+// What a peer may send, and what a session may do to another one.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// A coordinator that serves until the case ends.
+struct Serving {
+  coherence::Coordinator coordinator;
+  bool started;
+  std::thread acceptor;
+
+  explicit Serving(coherence::CoordinatorOptions options = coherence::CoordinatorOptions{})
+      : coordinator(std::move(options)), started(coordinator.start().ok()) {
+    if (started) {
+      acceptor = std::thread([this] { (void)coordinator.run(); });
+    }
+  }
+  ~Serving() {
+    (void)coordinator.stop();
+    if (acceptor.joinable()) acceptor.join();
+  }
+  Serving(const Serving&) = delete;
+  Serving& operator=(const Serving&) = delete;
+
+  [[nodiscard]] coherence::ClientOptions client(
+      const std::string& name,
+      coherence::ParticipantBootId boot = coherence::generate_participant_boot_id()) const {
+    coherence::ClientOptions options;
+    options.port = coordinator.port();
+    options.participant_name = name;
+    options.boot = boot;
+    return options;
+  }
+};
+
+bool answers(coherence::ControlClient& client) {
+  const auto pong = client.ping(1);
+  return pong.has_value() && pong.value().envelope.code == coherence::StatusCode::Ok;
+}
+
+/// One accepted connection whose answers the case writes itself.
+struct Scripted {
+  coherence::Listener listener = std::move(coherence::Listener::bind("127.0.0.1", 0).value());
+  std::thread server;
+
+  template <typename Script>
+  explicit Scripted(Script script) {
+    server = std::thread([this, script] {
+      auto accepted = listener.accept();
+      if (!accepted.has_value()) return;
+      coherence::Socket socket = std::move(accepted.value());
+      coherence::Frame hello;
+      if (!coherence::read_frame(socket, coherence::FrameLimits{}, hello).ok()) return;
+      script(socket, hello);
+    });
+  }
+  ~Scripted() {
+    (void)listener.interrupt();
+    server.join();
+  }
+  Scripted(const Scripted&) = delete;
+  Scripted& operator=(const Scripted&) = delete;
+
+  static void acknowledge(coherence::Socket& socket, const coherence::Frame& hello,
+                          std::uint64_t nonce) {
+    coherence::HelloResponse response;
+    response.session = coherence::generate_session_id();
+    response.epoch = coherence::CoordinatorEpoch::from_value(1);
+    response.protocol_version = coherence::protocol_version();
+    response.schema = coherence::persistence_schema();
+    response.build = "scripted";
+    response.nonce = nonce;
+    response.participant = coherence::ParticipantId::from_value(1);
+    coherence::ByteWriter body;
+    coherence::encode_hello_response(body, response);
+    coherence::FrameHeader header = hello.header;
+    header.type = coherence::MessageType::HelloAck;
+    (void)coherence::write_frame(socket, header, body.span());
+  }
+  static void answer(coherence::Socket& socket, const coherence::Frame& request,
+                     std::uint64_t correlation) {
+    coherence::ByteWriter body;
+    coherence::encode_response_envelope(
+        body, coherence::ResponseEnvelope{coherence::StatusCode::Ok, "ok", ""});
+    coherence::FrameHeader header = request.header;
+    header.type = coherence::MessageType::Response;
+    header.correlation = correlation;
+    (void)coherence::write_frame(socket, header, body.span());
+  }
+};
+
+coherence::AgentOptions agent_options(const Serving& serving, const std::string& name) {
+  coherence::AgentOptions options;
+  options.client = serving.client(name);
+  options.domain_name = "proof";
+  options.object_name = "shared";
+  options.object_length = 4096;
+  return options;
+}
+
+coherence::RegionSpec region_spec(const std::string& name) {
+  coherence::RegionSpec spec;
+  spec.name = name;
+  spec.length = 4096;
+  spec.seed = 5;
+  return spec;
+}
+
+}  // namespace
+
+CF_TEST(a_port_that_is_in_use_is_not_shared) {
+  coherence::initialize_networking();
+  auto first = coherence::Listener::bind("127.0.0.1", 0);
+  CF_REQUIRE(first.has_value());
+  CF_EXPECT(!coherence::Listener::bind("127.0.0.1", first.value().port()).has_value());
+}
+
+CF_TEST(a_coordinator_without_a_port_leaves_the_durable_state_alone) {
+  const std::filesystem::path state = std::filesystem::current_path() / "protocol-scratch";
+  std::error_code ec;
+  std::filesystem::remove_all(state, ec);
+  Serving first;
+  CF_REQUIRE(first.started);
+  coherence::CoordinatorOptions options;
+  options.port = first.coordinator.port();
+  options.state_directory = state;
+  {
+    coherence::Coordinator second{options};
+    CF_EXPECT(!second.start().ok());
+  }
+  CF_EXPECT(!std::filesystem::exists(state));
+  std::filesystem::remove_all(state, ec);
+}
+
+CF_TEST(an_undeclared_value_in_a_request_is_refused) {
+  Serving serving;
+  coherence::ControlClient client;
+  CF_REQUIRE(client.connect_and_handshake(serving.client("p")).ok());
+  coherence::CoherencePolicy policy = coherence::strict_policy("p");
+  policy.consistency = static_cast<coherence::ConsistencyModel>(200);
+  coherence::ByteWriter body;
+  body.strong_id(serving.coordinator.domain());
+  body.text("object");
+  body.u64(64);
+  coherence::encode_policy(body, policy);
+  const auto reply = client.request(coherence::MessageType::RegisterObject, body.span());
+  CF_REQUIRE(reply.has_value());
+  CF_EXPECT(reply.value().envelope.code != coherence::StatusCode::Ok);
+}
+
+CF_TEST(bytes_behind_a_request_are_refused) {
+  Serving serving;
+  coherence::ControlClient client;
+  CF_REQUIRE(client.connect_and_handshake(serving.client("p")).ok());
+  coherence::ByteWriter body;
+  body.text("extra");
+  body.u64(7);
+  const auto reply = client.request(coherence::MessageType::CreateDomain, body.span());
+  CF_REQUIRE(reply.has_value());
+  CF_EXPECT(reply.value().envelope.code != coherence::StatusCode::Ok);
+  CF_EXPECT_EQ_U(serving.coordinator.engine().snapshot().value().domains.size(), 1u);
+}
+
+CF_TEST(an_answer_above_the_frame_bound_does_not_cost_the_session) {
+  coherence::CoordinatorOptions options;
+  options.frames.max_body_bytes = 4096;
+  Serving serving(options);
+  for (int i = 0; i < 60; ++i) {
+    CF_REQUIRE(serving.coordinator.engine()
+                   .register_object(serving.coordinator.domain(), "object-" + std::to_string(i),
+                                    64, coherence::strict_policy("p"))
+                   .has_value());
+  }
+  coherence::ControlClient client;
+  coherence::ClientOptions connection = serving.client("p");
+  connection.frames.max_body_bytes = 4096;
+  CF_REQUIRE(client.connect_and_handshake(connection).ok());
+  const auto reply = client.request(coherence::MessageType::ListObjects, {});
+  CF_REQUIRE(reply.has_value());
+  CF_EXPECT(reply.value().envelope.code != coherence::StatusCode::Ok);
+  CF_EXPECT(answers(client));
+}
+
+CF_TEST(a_superseded_process_cannot_take_the_session_of_its_successor) {
+  Serving serving;
+  const auto old_boot = coherence::generate_participant_boot_id();
+  coherence::ControlClient first;
+  CF_REQUIRE(first.connect_and_handshake(serving.client("p", old_boot)).ok());
+  coherence::ControlClient successor;
+  CF_REQUIRE(successor.connect_and_handshake(serving.client("p")).ok());
+  coherence::ControlClient returned;
+  CF_EXPECT(!returned.connect_and_handshake(serving.client("p", old_boot)).ok());
+  CF_EXPECT(answers(successor));
+  const auto live = serving.coordinator.engine().find_participant("p").value();
+  CF_EXPECT(live.boot != old_boot);
+  CF_EXPECT(live.lifecycle == coherence::ParticipantLifecycle::Active);
+}
+
+CF_TEST(a_participant_reconnects_at_the_session_bound) {
+  coherence::CoordinatorOptions options;
+  options.max_sessions = 1;
+  Serving serving(options);
+  const auto boot = coherence::generate_participant_boot_id();
+  coherence::ControlClient first;
+  CF_REQUIRE(first.connect_and_handshake(serving.client("p", boot)).ok());
+  coherence::ControlClient second;
+  CF_EXPECT(second.connect_and_handshake(serving.client("p", boot)).ok());
+  CF_EXPECT(answers(second));
+  CF_EXPECT_EQ_U(serving.coordinator.active_sessions(), 1u);
+}
+
+CF_TEST(hellos_that_arrive_together_leave_one_live_session) {
+  Serving serving;
+  const auto boot = coherence::generate_participant_boot_id();
+  for (int round = 0; round < 20; ++round) {
+    std::vector<std::unique_ptr<coherence::ControlClient>> clients;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) clients.push_back(std::make_unique<coherence::ControlClient>());
+    for (auto& client : clients) {
+      threads.emplace_back([&serving, &boot, peer = client.get()] {
+        (void)peer->connect_and_handshake(serving.client("p", boot));
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    CF_REQUIRE(serving.coordinator.active_sessions() == 1);
+    int live = 0;
+    for (auto& client : clients) live += answers(*client) ? 1 : 0;
+    CF_REQUIRE(live == 1);
+    CF_REQUIRE(serving.coordinator.engine().find_participant("p").value().lifecycle ==
+               coherence::ParticipantLifecycle::Active);
+  }
+}
+
+CF_TEST(a_client_never_reads_the_answer_to_an_earlier_request) {
+  const Scripted peer([](coherence::Socket& socket, const coherence::Frame& hello) {
+    Scripted::acknowledge(socket, hello, hello.header.correlation);
+    coherence::Frame request;
+    if (!coherence::read_frame(socket, coherence::FrameLimits{}, request).ok()) return;
+    Scripted::answer(socket, request, request.header.correlation + 1);
+    Scripted::answer(socket, request, request.header.correlation + 1);
+    // Held open until the client gives the connection up.
+    (void)coherence::read_frame(socket, coherence::FrameLimits{}, request);
+  });
+  coherence::ClientOptions options;
+  options.port = peer.listener.port();
+  options.participant_name = "p";
+  options.boot = coherence::generate_participant_boot_id();
+  coherence::ControlClient client;
+  CF_REQUIRE(client.connect_and_handshake(options).ok());
+  CF_EXPECT(!client.ping(1).has_value());
+  // The second answer in the stream carries the correlation of this request,
+  // although nothing was read of it when it was written.
+  CF_EXPECT(!client.ping(2).has_value());
+}
+
+CF_TEST(an_acknowledgement_of_another_hello_opens_no_session) {
+  const Scripted peer([](coherence::Socket& socket, const coherence::Frame& hello) {
+    Scripted::acknowledge(socket, hello, hello.header.correlation + 1);
+  });
+  coherence::ClientOptions options;
+  options.port = peer.listener.port();
+  options.participant_name = "p";
+  options.boot = coherence::generate_participant_boot_id();
+  coherence::ControlClient client;
+  CF_EXPECT(!client.connect_and_handshake(options).ok());
+}
+
+CF_TEST(an_agent_finds_its_domain_by_its_whole_name) {
+  coherence::CoordinatorOptions options;
+  options.domain_name = "proof-2";
+  Serving serving(options);
+  coherence::Agent agent;
+  CF_REQUIRE(agent.configure(agent_options(serving, "a")).ok());
+  CF_REQUIRE(agent.join().ok());
+  const auto object = serving.coordinator.engine().get_object(agent.object()).value();
+  CF_EXPECT(object.domain != serving.coordinator.domain());
+}
+
+CF_TEST(an_agent_never_takes_the_object_of_another_domain) {
+  Serving serving;
+  coherence::CoherenceEngine& engine = serving.coordinator.engine();
+  const auto other = engine.create_domain("elsewhere").value();
+  const auto foreign =
+      engine.register_object(other.id, "shared", 4096, coherence::strict_policy("p")).value();
+  coherence::Agent agent;
+  CF_REQUIRE(agent.configure(agent_options(serving, "a")).ok());
+  CF_REQUIRE(agent.join().ok());
+  CF_EXPECT(agent.object() != foreign.id);
+}
+
+CF_TEST(two_agents_can_both_bring_synthetic_regions) {
+  Serving serving;
+  coherence::Agent first;
+  coherence::Agent second;
+  for (coherence::Agent* agent : {&first, &second}) {
+    const std::string name = agent == &first ? "a" : "b";
+    coherence::AgentOptions options = agent_options(serving, name);
+    coherence::RegionSpec spec = region_spec(name);
+    spec.backing = coherence::adapters::RegionBacking::Synthetic;
+    options.regions.push_back(spec);
+    CF_REQUIRE(agent->configure(options).ok());
+    CF_EXPECT(agent->join().ok());
+  }
+}
+
+CF_TEST(a_refused_publication_leaves_the_staged_version_in_place) {
+  Serving serving;
+  const std::string segment =
+      "cf-staged-" + std::to_string(coherence::generate_request_id().value());
+  auto staged = coherence::adapters::SharedSegment::open(segment, 4096, true);
+  CF_REQUIRE(staged.has_value());
+  coherence::AgentOptions options = agent_options(serving, "a");
+  options.regions.push_back(region_spec("a"));
+  options.staging_segment = segment;
+  options.staging_length = 4096;
+  coherence::Agent agent;
+  CF_REQUIRE(agent.configure(options).ok());
+  CF_REQUIRE(agent.join().ok());
+  std::vector<std::string> sink;
+  CF_REQUIRE(agent.execute("revalidate a", sink).ok());
+  CF_REQUIRE(agent.execute("write a", sink).ok());
+  CF_REQUIRE(agent.execute("publish a 0", sink).ok());
+  CF_REQUIRE(agent.authoritative_version().defined());
+  const std::vector<std::byte> published(staged.value().data(), staged.value().data() + 4096);
+  // Changed without being marked dirty, so the coordinator refuses to publish it.
+  CF_REQUIRE(agent.execute("poke a 0 171", sink).ok());
+  (void)agent.execute("publish a", sink);
+  CF_REQUIRE(agent.authoritative_version() == coherence::VersionId::from_value(1));
+  const std::vector<std::byte> after(staged.value().data(), staged.value().data() + 4096);
+  CF_EXPECT(after == published);
+}
+
+CF_TEST(an_agent_reports_the_reason_the_coordinator_gave) {
+  Serving serving;
+  coherence::AgentOptions options = agent_options(serving, "a");
+  options.regions.push_back(region_spec("a"));
+  coherence::Agent agent;
+  CF_REQUIRE(agent.configure(options).ok());
+  CF_REQUIRE(agent.join().ok());
+  coherence::CoherenceEngine& engine = serving.coordinator.engine();
+  CF_REQUIRE(engine
+                 .fence_participant(agent.client().participant(), engine.epoch(), "by the operator")
+                 .has_value());
+  std::vector<std::string> sink;
+  CF_EXPECT(agent.execute("write a", sink).code() == coherence::StatusCode::Fenced);
 }
 
 CF_TEST_MAIN()

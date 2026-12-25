@@ -467,7 +467,6 @@ CF_TEST(publication_durable_but_unanswered_does_not_produce_a_second_version_on_
   const auto committed = world.engine->publish(publish);
   CF_REQUIRE(committed.has_value());
   CF_REQUIRE(committed.value().state == coherence::PublicationState::Committed);
-  const coherence::VersionId published = committed.value().version;
 
   context.phase("RECOVER");
   // A coordinator restart must not turn a retried request into a second

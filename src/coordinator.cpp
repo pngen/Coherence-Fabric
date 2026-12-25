@@ -2,7 +2,9 @@
 #include "coherence/coordinator.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <set>
@@ -39,7 +41,11 @@ struct Coordinator::Impl {
   // Every socket a connection thread is serving, whether or not it has become
   // a session. A socket leaves this list, under the mutex, before it is closed.
   std::vector<std::shared_ptr<Socket>> live_sockets;
-  std::vector<std::thread> threads;
+  struct Connection {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
+  std::vector<Connection> threads;
   std::atomic<bool> stopping{false};
   std::atomic<std::uint64_t> accepted{0};
   std::atomic<std::uint64_t> rejected{0};
@@ -90,8 +96,11 @@ Status Coordinator::start() {
   if (!options_.state_directory.empty()) {
     options_.engine.enable_durability = true;
   }
+  // The port comes first. Opening the durable state advances the epoch and
+  // revokes every grant, which a coordinator that cannot serve must not do.
+  auto bound = Listener::bind(options_.bind_host, options_.port);
+  if (!bound.has_value()) return bound.status();
   engine_ = std::make_unique<CoherenceEngine>(options_.engine);
-
   if (!options_.state_directory.empty()) {
     auto store = std::make_shared<FileDurableStore>(options_.state_directory);
     auto recovered = engine_->attach_store(store);
@@ -120,9 +129,6 @@ Status Coordinator::start() {
     if (!created.has_value()) return created.status();
     domain_ = created.value().id;
   }
-
-  auto bound = Listener::bind(options_.bind_host, options_.port);
-  if (!bound.has_value()) return bound.status();
   listener_ = std::move(bound.value());
   port_ = listener_.port();
   started_ = true;
@@ -136,22 +142,52 @@ std::uint64_t Coordinator::active_sessions() const {
 
 Status Coordinator::run() {
   if (!started_) return Status(StatusCode::InvalidState, "the coordinator has not been started");
+  std::uint32_t failures = 0;
   while (!impl_->stopping.load(std::memory_order_acquire)) {
     auto accepted = listener_.accept();
     if (!accepted.has_value()) {
       if (impl_->stopping.load(std::memory_order_acquire)) break;
+      if (!listener_.valid()) return accepted.status();
+      // One failed accept is no reason to stop serving. A cause that persists,
+      // such as a lack of handles, is waited out rather than polled.
+      failures = std::min<std::uint32_t>(failures + 1, 50);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10 * failures));
       continue;
     }
+    failures = 0;
     Socket socket = std::move(accepted.value());
+    std::vector<Impl::Connection> ended;
     {
       std::lock_guard<std::mutex> guard(impl_->mutex);
       // stop() collects the connection threads under this mutex after it has
       // set the flag, so a thread started here is always one it joins.
       if (impl_->stopping.load(std::memory_order_acquire)) break;
-      impl_->threads.emplace_back([this, sock = std::move(socket)]() mutable {
-        (void)serve_socket(std::move(sock));
-      });
+      auto& threads = impl_->threads;
+      const auto first_ended =
+          std::stable_partition(threads.begin(), threads.end(), [](const Impl::Connection& entry) {
+            return !entry.finished->load(std::memory_order_acquire);
+          });
+      std::move(first_ended, threads.end(), std::back_inserter(ended));
+      threads.erase(first_ended, threads.end());
+      // A connection that cannot be served is dropped. It must not take the
+      // coordinator and every other session with it.
+      try {
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        threads.reserve(threads.size() + 1);
+        std::thread worker([this, finished, sock = std::move(socket)]() mutable {
+          try {
+            (void)serve_socket(std::move(sock));
+          } catch (...) {
+            impl_->rejected.fetch_add(1, std::memory_order_relaxed);
+          }
+          finished->store(true, std::memory_order_release);
+        });
+        threads.push_back(Impl::Connection{std::move(worker), std::move(finished)});
+      } catch (const std::exception&) {
+        impl_->rejected.fetch_add(1, std::memory_order_relaxed);
+      }
     }
+    for (Impl::Connection& entry : ended) entry.thread.join();
   }
   return Status::success();
 }
@@ -170,7 +206,7 @@ Status Coordinator::stop() {
   }
   impl_->stopping.store(true, std::memory_order_release);
   (void)listener_.interrupt();
-  std::vector<std::thread> threads;
+  std::vector<Impl::Connection> threads;
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     // Every socket being served is shut down, not only those that became
@@ -181,8 +217,8 @@ Status Coordinator::stop() {
     }
     threads.swap(impl_->threads);
   }
-  for (std::thread& thread : threads) {
-    if (thread.joinable()) thread.join();
+  for (Impl::Connection& entry : threads) {
+    if (entry.thread.joinable()) entry.thread.join();
   }
   (void)listener_.close();
   started_ = false;
@@ -309,17 +345,6 @@ Status Coordinator::serve_socket(Socket socket) {
   const std::uint64_t max_sessions = options_.max_sessions == 0 ? 1 : options_.max_sessions;
   ParticipantRecord participant;
   bool observer = hello.observer;
-  if (observer) {
-    // An observer session is a session: it counts against the bound too.
-    bool at_capacity = false;
-    {
-      std::lock_guard<std::mutex> guard(impl_->mutex);
-      at_capacity = impl_->sessions.size() >= max_sessions;
-    }
-    if (at_capacity) {
-      return refuse(StatusCode::CapacityExceeded, "session capacity reached");
-    }
-  }
   if (!observer) {
     if (hello.participant_name.empty()) {
       return refuse(StatusCode::InvalidArgument, "a participant name is required");
@@ -328,47 +353,6 @@ Status Coordinator::serve_socket(Socket socket) {
       return refuse(StatusCode::InvalidArgument,
                     "a participant boot identity is required");
     }
-    // Connection replacement: an existing live session for this participant is
-    // closed first so that two incarnations never hold authority at once.
-    bool at_capacity = false;
-    {
-      std::lock_guard<std::mutex> guard(impl_->mutex);
-      at_capacity = impl_->sessions.size() >= max_sessions;
-      if (!at_capacity) {
-        auto existing = engine_->find_participant(hello.participant_name);
-        if (existing.has_value()) {
-          const auto it = impl_->participant_session.find(existing.value().id);
-          if (it != impl_->participant_session.end()) {
-            const auto old = impl_->sessions.find(it->second);
-            if (old != impl_->sessions.end()) {
-              old->second->replaced = true;
-              if (old->second->socket) (void)old->second->socket->shutdown();
-              impl_->sessions.erase(old);
-              impl_->participant_session.erase(it);
-            }
-          }
-          if (existing.value().boot != hello.boot) {
-            // A new boot identity supersedes the previous incarnation. Anything
-            // the previous incarnation still held is revoked before admission.
-            (void)engine_->fence_participant(
-                existing.value().id, engine_->epoch(),
-                "superseded by a new participant boot identity");
-          }
-        }
-      }
-    }
-    // Refused outside the mutex: the refusal writes to the socket and closes it.
-    if (at_capacity) {
-      return refuse(StatusCode::CapacityExceeded, "session capacity reached");
-    }
-    auto registered = engine_->register_participant(hello.participant_name, hello.boot,
-                                                    engine_->epoch(), hello.node_label);
-    if (!registered.has_value()) {
-      return refuse(registered.status().code(), registered.status().message(),
-                    registered.status().detail());
-    }
-    participant = registered.value();
-    session->participant = participant.id;
   }
   session->boot = hello.boot;
   session->observer = observer;
@@ -377,11 +361,50 @@ Status Coordinator::serve_socket(Socket socket) {
   if (session->id.is_nil()) {
     return refuse(StatusCode::InternalError, "a session identity could not be generated");
   }
+  // Admission is one step: the bound, the replacement of an earlier connection of
+  // the same participant, its registration and the new session. Two hellos that
+  // arrive together would otherwise both pass the bound, or leave a session
+  // behind whose end fences the incarnation that is live by then.
+  Status admitted = Status::success();
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    impl_->sessions.emplace(session->id, session);
-    if (!observer) impl_->participant_session[participant.id] = session->id;
+    auto replaced = impl_->sessions.end();
+    if (!observer) {
+      const auto existing = engine_->find_participant(hello.participant_name);
+      if (existing.has_value()) {
+        const auto it = impl_->participant_session.find(existing.value().id);
+        if (it != impl_->participant_session.end()) replaced = impl_->sessions.find(it->second);
+      }
+    }
+    const std::uint64_t staying =
+        impl_->sessions.size() - (replaced != impl_->sessions.end() ? 1u : 0u);
+    if (staying >= max_sessions) {
+      admitted = Status(StatusCode::CapacityExceeded, "session capacity reached");
+    } else if (!observer) {
+      // Registration fences a superseded incarnation itself, and refuses a boot
+      // identity that was superseded before. Until it has succeeded the live
+      // session is left alone.
+      auto registered = engine_->register_participant(hello.participant_name, hello.boot,
+                                                      engine_->epoch(), hello.node_label);
+      if (!registered.has_value()) {
+        admitted = registered.status();
+      } else {
+        participant = registered.value();
+        session->participant = participant.id;
+      }
+    }
+    if (admitted.ok()) {
+      if (replaced != impl_->sessions.end()) {
+        replaced->second->replaced = true;
+        if (replaced->second->socket) (void)replaced->second->socket->shutdown();
+        impl_->sessions.erase(replaced);
+      }
+      impl_->sessions.emplace(session->id, session);
+      if (!observer) impl_->participant_session[participant.id] = session->id;
+    }
   }
+  // Refused outside the mutex: the refusal writes to the socket and closes it.
+  if (!admitted.ok()) return refuse(admitted.code(), admitted.message(), admitted.detail());
 
   HelloResponse hello_response;
   hello_response.session = session->id;
@@ -392,6 +415,7 @@ Status Coordinator::serve_socket(Socket socket) {
   hello_response.nonce = hello.nonce;
   hello_response.participant = participant.id;
   hello_response.observer = observer;
+  Status outcome = Status::success();
   {
     ByteWriter body;
     encode_hello_response(body, hello_response);
@@ -399,21 +423,11 @@ Status Coordinator::serve_socket(Socket socket) {
     header.version = static_cast<std::uint16_t>(protocol_version());
     header.type = MessageType::HelloAck;
     header.correlation = hello_frame.header.correlation;
-    Status sent = write_frame(*session->socket, header, body.span());
-    if (!sent.ok()) {
-      {
-        std::lock_guard<std::mutex> guard(impl_->mutex);
-        impl_->sessions.erase(session->id);
-        impl_->participant_session.erase(participant.id);
-      }
-      close_socket();
-      return sent;
-    }
+    // A peer that is gone already ends its session like any other lost one.
+    outcome = write_frame(*session->socket, header, body.span());
   }
-
   // --- request loop --------------------------------------------------------
-  Status outcome = Status::success();
-  for (;;) {
+  while (outcome.ok()) {
     Frame frame;
     Status received = read_frame(*session->socket, options_.frames, frame);
     if (!received.ok()) {
@@ -458,15 +472,32 @@ Status Coordinator::serve_socket(Socket socket) {
         session->correlation_set.erase(session->recent_correlations.front());
         session->recent_correlations.pop_front();
       }
-      Status dispatched = dispatch(session, frame, body, envelope);
+      Status dispatched = Status::success();
+      try {
+        dispatched = dispatch(session, frame, body, envelope);
+      } catch (const std::exception& error) {
+        // The session goes on, and so does the coordinator.
+        dispatched = Status(StatusCode::InternalError, "the request could not be completed",
+                            error.what());
+        envelope = envelope_from(dispatched);
+      }
       if (!dispatched.ok() && envelope.code == StatusCode::Ok) {
         envelope = envelope_from(dispatched);
       }
+      if (!dispatched.ok()) body = ByteWriter{};
     }
-
     ByteWriter out;
     append_status(out, envelope);
-    out.raw(body.span());
+    if (body.size() > options_.frames.max_body_bytes - std::min<std::size_t>(
+                          out.size(), options_.frames.max_body_bytes)) {
+      // The peer would refuse the frame and lose its session over it.
+      out = ByteWriter{};
+      append_status(out, make_envelope(StatusCode::OversizedInput,
+                                       "the answer exceeds the control frame bound",
+                                       "bytes=" + std::to_string(body.size())));
+    } else {
+      out.raw(body.span());
+    }
     FrameHeader header;
     header.version = static_cast<std::uint16_t>(protocol_version());
     header.type = MessageType::Response;
@@ -486,28 +517,30 @@ Status Coordinator::serve_socket(Socket socket) {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     impl_->sessions.erase(session->id);
     const auto it = impl_->participant_session.find(session->participant);
-    if (it != impl_->participant_session.end() && it->second == session->id) {
+    // The end of the session is recorded in the same step that takes it off the
+    // list. A new connection of the participant is admitted before or after it,
+    // never between the two.
+    if (!observer && it != impl_->participant_session.end() && it->second == session->id) {
       impl_->participant_session.erase(it);
+      const auto still_live = engine_->get_participant(session->participant);
+      if (still_live.has_value() && still_live.value().boot == session->boot) {
+        if (session->said_goodbye) {
+          (void)engine_->mark_session_closed(session->participant, session->boot,
+                                             engine_->epoch());
+        } else {
+          // The connection disappeared without a goodbye: treat it as a
+          // participant death. Authority held by that incarnation is fenced and
+          // never restored.
+          (void)engine_->fence_participant(
+              session->participant, engine_->epoch(),
+              "the control connection was lost without a clean shutdown");
+        }
+      }
     }
   }
   (void)session->socket->shutdown();
   close_socket();
-
-  if (observer || session->replaced) return Status::success();
-  if (!session->participant.defined()) return Status::success();
-
-  const auto still_live = engine_->get_participant(session->participant);
-  if (!still_live.has_value()) return Status::success();
-  if (still_live.value().boot != session->boot) return Status::success();
-
-  if (session->said_goodbye) {
-    (void)engine_->mark_session_closed(session->participant, session->boot, engine_->epoch());
-  } else {
-    // The connection disappeared without a goodbye: treat it as a participant
-    // death. Authority held by that incarnation is fenced and never restored.
-    (void)engine_->fence_participant(session->participant, engine_->epoch(),
-                                     "the control connection was lost without a clean shutdown");
-  }
+  if (observer || session->replaced || session->said_goodbye) return Status::success();
   return outcome;
 }
 
@@ -541,8 +574,14 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
   ByteReader reader(frame.body);
 
   auto fail = [&](const Status& status) {
-    envelope = envelope_from(status);
-    return status;
+    // A decoder that meets an undeclared value or bytes behind the request stops
+    // without an error of its own. That is a refusal too, never a success.
+    const Status refused =
+        status.ok() ? Status(StatusCode::ProtocolViolation, "the request could not be decoded",
+                             std::string(to_token(frame.header.type)))
+                    : status;
+    envelope = envelope_from(refused);
+    return refused;
   };
   auto succeed = [&](std::string text) {
     envelope = make_envelope(StatusCode::Ok, "ok");
@@ -568,7 +607,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
   switch (frame.header.type) {
     case MessageType::Ping: {
       std::uint64_t nonce = 0;
-      if (!reader.u64(nonce)) return fail(reader.status());
+      if (!reader.u64(nonce) || !reader.at_end()) return fail(reader.status());
       envelope = make_envelope(StatusCode::Ok, "pong");
       body.u64(nonce);
       body.strong_id(epoch);
@@ -577,7 +616,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::CreateDomain: {
       std::string name;
-      if (!decode_create_domain(reader, name, limits)) return fail(reader.status());
+      if (!decode_create_domain(reader, name, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       auto created = engine.create_domain(name);
       if (!created.has_value()) return fail(created.status());
       encode_domain(body, created.value());
@@ -589,7 +630,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
       std::string name;
       std::uint64_t length = 0;
       CoherencePolicy policy;
-      if (!decode_register_object(reader, domain, name, length, policy, limits)) {
+      if (!decode_register_object(reader, domain, name, length, policy, limits) || !reader.at_end()) {
         return fail(reader.status());
       }
       auto object = engine.register_object(domain, name, length, policy);
@@ -600,7 +641,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::RegisterRegion: {
       RegionRegistration registration;
-      if (!decode_region_registration(reader, registration, limits)) {
+      if (!decode_region_registration(reader, registration, limits) || !reader.at_end()) {
         return fail(reader.status());
       }
       registration.context.participant = session->participant;
@@ -614,7 +655,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::AcquireRead: {
       ReadRequest request;
-      if (!decode_read_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_read_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -626,7 +669,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::AcquireWrite: {
       WriteRequest request;
-      if (!decode_write_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_write_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -638,7 +683,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::MarkDirty: {
       DirtyRequest request;
-      if (!decode_dirty_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_dirty_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -648,7 +695,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::Publish: {
       PublishRequest request;
-      if (!decode_publish_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_publish_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -660,7 +709,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::Invalidate: {
       InvalidationRequest request;
-      if (!decode_invalidation_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_invalidation_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.epoch = epoch;
       auto outcome = engine.invalidate(request);
       if (!outcome.has_value()) return fail(outcome.status());
@@ -670,7 +721,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::AcknowledgeInvalidation: {
       InvalidationAck acknowledgement;
-      if (!decode_invalidation_ack(reader, acknowledgement, limits)) {
+      if (!decode_invalidation_ack(reader, acknowledgement, limits) || !reader.at_end()) {
         return fail(reader.status());
       }
       acknowledgement.context.participant = session->participant;
@@ -684,7 +735,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::SyncBegin: {
       SyncRequest request;
-      if (!decode_sync_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_sync_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -696,7 +749,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::SyncComplete: {
       SyncCompleteRequest request;
-      if (!decode_sync_complete(reader, request, limits)) return fail(reader.status());
+      if (!decode_sync_complete(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -708,7 +763,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::SyncFail: {
       SyncFailRequest request;
-      if (!decode_sync_fail(reader, request, limits)) return fail(reader.status());
+      if (!decode_sync_fail(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -720,7 +777,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::Release: {
       ReleaseRequest request;
-      if (!decode_release_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_release_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -732,7 +791,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::Revalidate: {
       RevalidateRequest request;
-      if (!decode_revalidate_request(reader, request, limits)) return fail(reader.status());
+      if (!decode_revalidate_request(reader, request, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       request.context.participant = session->participant;
       request.context.boot = session->boot;
       request.context.epoch = epoch;
@@ -748,7 +809,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
       std::string note;
       if (!decode_object_ref(reader, object)) return fail(reader.status());
       if (!reader.u64(generation)) return fail(reader.status());
-      if (!decode_text_block(reader, note, limits)) return fail(reader.status());
+      if (!decode_text_block(reader, note, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       auto resolved = engine.resolve_recovery(
           object, coherence::ObjectGeneration::from_value(generation), epoch, note);
       if (!resolved.has_value()) return fail(resolved.status());
@@ -758,7 +821,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     }
     case MessageType::Snapshot: {
       SnapshotOptions options;
-      if (!decode_snapshot_options(reader, options)) return fail(reader.status());
+      if (!decode_snapshot_options(reader, options) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       auto snapshot = engine.snapshot(options);
       if (!snapshot.has_value()) return fail(snapshot.status());
       return succeed(snapshot.value().render());
@@ -848,7 +913,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
       ObjectGeneration generation;
       PolicyGeneration expected;
       CoherencePolicy policy;
-      if (!decode_set_policy(reader, object, generation, expected, policy, limits)) {
+      if (!decode_set_policy(reader, object, generation, expected, policy, limits) || !reader.at_end()) {
         return fail(reader.status());
       }
       auto updated = engine.set_policy(object, generation, expected, policy);
@@ -860,7 +925,9 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     case MessageType::FenceParticipant: {
       ParticipantId id;
       std::string reason;
-      if (!decode_fence_participant(reader, id, reason, limits)) return fail(reader.status());
+      if (!decode_fence_participant(reader, id, reason, limits) || !reader.at_end()) {
+        return fail(reader.status());
+      }
       auto fenced = engine.fence_participant(id, epoch, reason);
       if (!fenced.has_value()) return fail(fenced.status());
       // Any live session for that incarnation is closed.
@@ -881,7 +948,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     case MessageType::RetireRegion: {
       std::uint64_t id = 0;
       std::uint64_t generation = 0;
-      if (!decode_retire(reader, id, generation)) return fail(reader.status());
+      if (!decode_retire(reader, id, generation) || !reader.at_end()) return fail(reader.status());
       Status retired =
           engine.retire_region(RegionId::from_value(id), RegionGeneration::from_value(generation),
                                epoch);
@@ -891,7 +958,7 @@ Status Coordinator::dispatch(const std::shared_ptr<Session>& session, const Fram
     case MessageType::RetireObject: {
       std::uint64_t id = 0;
       std::uint64_t generation = 0;
-      if (!decode_retire(reader, id, generation)) return fail(reader.status());
+      if (!decode_retire(reader, id, generation) || !reader.at_end()) return fail(reader.status());
       Status retired = engine.retire_object(ObjectId::from_value(id),
                                             ObjectGeneration::from_value(generation), epoch);
       if (!retired.ok()) return fail(retired);
